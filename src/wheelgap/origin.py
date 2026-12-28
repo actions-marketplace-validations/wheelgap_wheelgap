@@ -17,6 +17,7 @@ from .sources import Package, Source
 # UV_INDEX_* variable counts (UV_INDEX_<NAME>_USERNAME names an index configured somewhere).
 INDEX_ENV = (
     "PIP_INDEX_URL",
+    "PIP_PYPI_URL",  # pip's other name for --index-url
     "PIP_EXTRA_INDEX_URL",
     "PIP_FIND_LINKS",
     "PIP_NO_INDEX",
@@ -89,14 +90,25 @@ def known_pypi(
     - the run looks packages up on pypi.org: no --index-url (`simple_index`) and no WHEELGAP_INDEX_URL mirror;
     - the package comes from an index (not git, a path, a URL, or a skipped private index);
     - either its lock says it came from PyPI (uv.lock's registry, pylock.toml's index, a poetry.lock legacy source
-      or a pixi.lock index is exactly https://pypi.org/simple), or this run found it on pypi.org
-      (Package.found_on_pypi) and neither its input (Source.pypi_only) nor the environment (index_env) names another
-      index.
+      or a pixi.lock index is exactly https://pypi.org/simple), or every file its lock records is on PyPI's file host
+      (Package.pypi_files: a pdm.lock with static URLs), or this run found it on pypi.org (Package.found_on_pypi) and
+      neither its input (Source.pypi_only) nor the environment (index_env) names another index.
 
-    So never a pdm.lock entry, a poetry.lock or pixi.lock entry that records no index, a pylock.toml entry with no
-    index, a requirements file with an --index-url line, or anything else wheelgap can't place."""
+    So never a pdm.lock entry that records file names only (PDM's default), a poetry.lock or pixi.lock entry that
+    records no index (Poetry writes none for PyPI, but a mirror plugin such as poetry-plugin-pypi-mirror writes none
+    for its mirror either), a pylock.toml entry with no index, a requirements file with an --index-url line, or
+    anything else wheelgap can't place."""
     if other_index(simple_index, env) is not None or pkg.skip or pkg.key in private:
         return False
     if isinstance(pkg.registry, str) and pkg.registry.rstrip("/") == pypi.PYPI_SIMPLE:
         return True
-    return pkg.found_on_pypi and source.pypi_only and index_env(env) is None
+    if pkg.pypi_files and pkg.registry is None:
+        return True
+    found = pkg.found_on_pypi
+    if pkg.marker_group is not None and not found:
+        # A name required under several markers (sources.MarkerGroup): its `unknown` stand-in and a merge that
+        # conflicts are never looked up, so the name is placed by the group's other packages, which are.
+        found = any(
+            p.found_on_pypi for m in pkg.marker_group.members for p in (m, *m.resolutions.values()) if not p.skip
+        )
+    return found and source.pypi_only and index_env(env) is None

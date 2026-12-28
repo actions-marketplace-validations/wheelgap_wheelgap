@@ -1,22 +1,31 @@
 # wheelgap
 
-**Find the Python dependencies that have no prebuilt wheel for your target platform, before your Docker build does.**
+**Stop your Python dependencies from running their own build code when you install them.**
 
 Point it at your lockfile and the platforms you ship to (ARM servers, Alpine images, Windows on ARM, free-threaded
-Python 3.14t). It tells you which packages pip or uv will have to compile from source, and which can't be installed at
-all.
+Python 3.14t). It tells you which packages pip or uv will have to compile from source, running the package's own
+build code on your machine, and which can't be installed at all. [`wheelgap lockdown`](cli.md#lockdown) prints the uv
+or pip settings that refuse every build except the ones you can't avoid yet.
 
 ```bash
-uvx wheelgap uv.lock -p 3.13 -t linux-aarch64,musl-aarch64
+uvx wheelgap@latest uv.lock -p 3.13 -t linux-aarch64,musl-aarch64
+uvx wheelgap@latest lockdown uv.lock -p 3.13 -t linux-aarch64,musl-aarch64
 ```
 
-```text
-wheelgap 0.11.0 · uv.lock · 5 packages · Python 3.13
+<aside class="wg-try" aria-labelledby="try-in-your-browser">
+<p class="wg-try-title" id="try-in-your-browser">Try it in your browser</p>
+<p>No install: paste a GitHub repo and see which of its dependencies have no wheel for the platforms it ships to.</p>
+<p><a class="wg-try-button" href="https://wheelgap.github.io/tracker/check/">Check a repo</a></p>
+</aside>
 
-package    version  linux-aarch64  musl-aarch64
-fastlib    2.0.0    ● source       ● source
-nativeext  0.3      ● source       ● source
-puresdist  1.0      ● source       ● source
+<!-- sample: uvproj -p 3.13 -t linux-aarch64,musl-aarch64 -->
+```text
+wheelgap 0.19.0 · uv.lock · 5 packages · Python 3.13
+
+package                  version  linux-aarch64  musl-aarch64
+fastlib                  2.0.0    ● source       ● source
+nativeext (via fastlib)  0.3      ● source       ● source
+puresdist                1.0      ● source       ● source
 
 2 packages with wheels for every target hidden (--all to show)
 skipped 2 non-index packages: demo (editable), gitdep (git)
@@ -24,11 +33,12 @@ linux-aarch64  3 from source
 musl-aarch64   3 from source
 3 of 5 packages have gaps: 3 will build from source.
 Run with --explain to see which wheels were rejected and why.
+Run with --fix for a way out: an upgrade where a newer release has the wheel, else wheelgap's gap wheel index.
 ```
 
 (That's the test project in `tests/fixtures/uvproj`, which needs no network.)
 
-![wheelgap demo](demo.gif)
+![wheelgap demo](demo.gif){ width="1536" height="562" }
 
 ## Where to start
 
@@ -38,7 +48,7 @@ Run with --explain to see which wheels were rejected and why.
 - [Windows on ARM](windows-arm.md): check for missing wheels and understand source-build failures.
 - [Free-threaded Python](free-threading.md): a wheel isn't the whole answer — imports that turn the GIL back on.
 - [Configuration](configuration.md): every `[tool.wheelgap]` key in `pyproject.toml`.
-- [Output](output.md): the text table, `--json`, `--markdown`, `--junit` and exit codes.
+- [Output](output.md): the text table, `--json`, `--markdown`, `--junit`, `--sarif` and exit codes.
 - [CI](ci.md): the GitHub Action, pre-commit and GitLab CI.
 - [Command line](cli.md): every flag.
 - [Python API](python-api.md), [MCP server](mcp.md) and [AI coding agents](agents.md).
@@ -46,7 +56,7 @@ Run with --explain to see which wheels were rejected and why.
 
 ## Versions
 
-These pages describe wheelgap on the `main` branch. Anything marked **after 0.11.0** isn't in a release on PyPI yet;
+These pages describe wheelgap on the `main` branch. Anything marked **after 0.19.0** isn't in a release on PyPI yet;
 the [changelog](https://github.com/wheelgap/wheelgap/blob/main/CHANGELOG.md) lists it under "Unreleased". Check
 `uvx wheelgap@latest --help` for the flags the released version has.
 

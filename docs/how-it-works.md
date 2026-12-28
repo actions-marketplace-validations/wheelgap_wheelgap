@@ -5,31 +5,73 @@ same question pip and uv ask: is there a wheel whose tags this target accepts? I
 with [`packaging`](https://packaging.pypa.io/) and checks them against the exact tag set the target accepts, the
 same logic pip and uv use to pick a wheel. If there's no such wheel, an sdist means a source build (`source`), and no
 sdist means the install fails (`missing`). Where wheelgap can't be sure, it says `unknown` rather than guess.
+For the known cases where wheelgap's answer can differ from pip's and uv's, see
+[Where wheelgap differs from pip and uv](differences.md).
 
 ## Where the file lists come from
 
 - **Lockfiles are read offline.** `uv.lock`, `pylock.toml`, `poetry.lock` and `pdm.lock` already record every file
   published for each pinned version (except a `uv.lock` or `pylock.toml` whose `requires-python` leaves out the Python
   you check; see [below](#index-lookups)).
-- **`requirements.txt`, `requirements.lock`, `Pipfile.lock`, `pyproject.toml`, package names and
-  `pixi.lock`** are looked up on the PyPI JSON API. wheelgap checks the requirements you give it and doesn't resolve
-  dependencies, so feed it a fully pinned file. See [Inputs](inputs.md).
+- **`requirements.txt`, `requirements.lock`, `Pipfile.lock`, `pyproject.toml`, package names, `pixi.lock` and
+  the `pip:` list of a conda `environment.yml`** are looked up on the PyPI JSON API. wheelgap checks the
+  requirements you give it and doesn't resolve dependencies, so feed it a fully pinned file. See [Inputs](inputs.md).
 
 ## Version ranges
 
 Version ranges such as `numpy>=1.26,<2` use the newest matching release with a non-yanked file whose
 `Requires-Python` permits the selected Python. With several `-p` versions, each Python major/minor selects its own
 release from one index response. Regular and free-threaded builds of the same Python share release selection, but
-each still checks its own wheel tags. Missing or invalid `Requires-Python` metadata is treated as unrestricted.
+each still checks its own wheel tags. Missing or invalid `Requires-Python` metadata is treated as unrestricted (pip's rule; a `uv pip install` line refuses it where it could change the pick, below). A pre-release counts only when the range names one or nothing else matches, as in pip, unless a requirements file sets `--pre`, `--all-releases` or `--only-final` (see [requirements files](inputs.md#requirements-files)).
 Exact pins (`name==1.2.3`) skip files whose `Requires-Python` excludes the selected Python, as pip does, and resolve
 per Python the same way. Bare package names keep their existing behavior. This applies to both the PyPI JSON API and
-`--index-url` simple indexes.
+`--index-url` simple indexes. A `uv.lock` is the exception: it's answered the way `uv sync` installs it, and uv
+checks only the lower bound of `Requires-Python`, so with `--online` a file that pip leaves out for a `<` or `<=`
+bound, or for `==3.14.*`, `~=3.14.0` or `!=3.15.*` on Python 3.15, still counts, and the report says pip would refuse
+it (see [uv.lock](inputs.md#uvlock)).
+For a range or a bare name, a target that the newest matching release has no file pip would take for (no matching wheel,
+and no sdist, or only one `--only-binary` forbids) shows `unknown`, not `missing`: pip installs an older release in the
+range that has one (see [differences](differences.md#version-ranges)). When no other release the range allows has a file
+pip would take there, or for a pin, it shows `missing`.
+
+Under a `RUN uv pip install` line read with `--dockerfile-inputs`, a range or a bare name is answered by uv's rule,
+for each Python (a bare name resolves per Python there, as a range does). uv checks only the lower bound of
+`Requires-Python`, so it can take a newer release that pip skips for its upper bound, unless that release has no file
+for the Python at all (only wheels for other Pythons), which uv passes over too. The release uv picks is the one
+checked: `sktime>=0.1,<0.21` on Python 3.13 is answered for 0.20.1, whose `Requires-Python` is `>=3.8,<3.12`, as uv
+installs it, though pip would install 0.1.0. As for a `uv.lock`, the report says where pip would refuse a file uv
+takes (`pip_refuses` in `--json`). Pre-releases are picked as uv's default (`if-necessary`) picks them: the newest
+final release the range allows, even where the specifier names a pre-release (uv 0.13.10 installs Django 4.2.30 for
+`Django>=4.2,<=5.0rc1`; pip installs 5.0rc1), and the newest pre-release only when the range allows no final release
+(`Django>=5.0a1,<=5.0rc1` is 5.0rc1 for both). A requirement where a final release the range allows can't be
+installed on the Python (its `Requires-Python`, or no file for that Python) while a pre-release can, one where pip's
+pick or a newer release in the range has an invalid or unsupported `Requires-Python`, and one whose pick has a file
+without a `Requires-Python` field in the index response are refused and reported `unknown` rather than guessed. The
+older releases that make a target `unknown` rather than `missing` (above) are the ones uv would take: their
+`Requires-Python` upper bound is ignored, and pre-releases count too, since uv falls back to one once every final
+release the range allows has no file for the target. A line's `--exclude-newer` leaves out each file uploaded at or
+after the cutoff before any of this, as uv does, so `requests>=2.31,<=2.32.3` with `--exclude-newer 2024-05-28` is
+answered for 2.32.2.
 
 Distinct resolutions appear as separate rows in text, Markdown and JSON, each with its selected version and only
 that Python's eligible files. Targets using another resolution show `–` (`n/a` in JSON). Identical resolutions share
 a row; the same version can appear twice if its eligible files differ by Python. A Python with no matching release
 gets `unknown` with its own error, while other Pythons still show their results. The Python `check_lockfile()` API
 uses the same representation with separate `Result` objects.
+
+## Which patch release is checked {#patch-release}
+
+wheelgap knows a Python by its minor version, so `-p 3.9` means Python 3.9 at its newest patch release. A release's
+`Requires-Python` is compared with that: a late patch release of 3.9, later than any that exists. So a release that
+leaves out early patch releases, with `!=3.9.0` or `>=3.9.2`, counts as installable on that Python, as it is for
+anyone on a current 3.9. (A dependency marker on `python_full_version` whose answer depends on the patch release
+counts as unknown instead, so the dependency is kept.)
+
+For an exact final patch release, use `-p 3.9.1`, a patch-pinned Docker image such as `python:3.9.1-slim`,
+or a matching `.python-version` pin. Wheelgap then checks `Requires-Python` and full-version dependency markers
+against that release. For example, pip refuses cryptography 44.0.0 on 3.9.1, which it excludes, but admits it on
+3.9.2; wheelgap now distinguishes these. uv's lower-bound-only file compatibility rule still applies.
+Pre-release image tags retain the minor-version approximation and a note when the tag names a patch.
 
 ## Environment markers
 
@@ -43,11 +85,17 @@ still checked, so a possible gap is reported rather than hidden. See
 
 - `--online` re-checks lockfile packages against PyPI. Packages the lock says came from another index keep their
   locked files, so their names are never sent to PyPI. Use it when a project has uploaded new wheels for an existing
-  version since you locked, or if your `uv.lock` was generated with `environments` restrictions.
+  version since you locked.
+- A `uv.lock` made with `[tool.uv] environments` is locked for those environments only: uv leaves out what other
+  platforms need and `uv sync` fails there, so a target outside them is an error rather than a list
+  of gaps, and the default targets are narrowed to the ones the lock covers. See [uv.lock](inputs.md#uvlock).
 - A `uv.lock` or `pylock.toml` whose `requires-python` leaves out a target's Python (say `==3.13.*`, checked with
   `-p 3.14t`) may be missing wheels for it, because uv only keeps the wheels that can serve `requires-python`. Without
   `--online`, wheelgap then also looks up its PyPI packages on the index, keeps the lock's own files if a lookup fails,
-  and prints a note (with `-q`, only when some packages couldn't be re-checked).
+  and prints a note (with `-q`, only when some packages couldn't be re-checked). Because uv simplified away markers
+  that can't change inside `requires-python`, wheelgap also reads the parents' own `Requires-Dist` and leaves out a
+  package no parent would install there, naming it in a note; a parent it can't read keeps its child in the check.
+  `wheelgap diff` doesn't compare such a target at all (see [what counts as worse](diff.md#what-counts-as-worse)).
 - `--offline` never contacts an index, for CI and coding agents without network. Inputs that need a lookup make it
   exit 2 with an error naming the packages. The `requires-python` re-check above is skipped, with a note that those
   Pythons may show false gaps. `offline = true` in `[tool.wheelgap]` makes it the project default.
@@ -73,8 +121,22 @@ The same folder also keeps, for 24 hours each:
 
 - `--conda-forge` answers, cut down to the subdir, Python, ABI and virtual-package needs of each build of the checked
   version;
+- `--piwheels` answers, cut down to the checked version's wheel filenames and the apt packages piwheels lists for each;
 - `--notes` lookups, a package the tracker doesn't list included;
 - `--build-info` answers (the sdist's `[build-system]` table), but only from a download that matched its sha256.
+- `--deps` reads of each wheel's metadata file (its `Requires-Dist` lines), keyed by a hash of the file's URL, so a
+  repeat `--deps` run asks the index only for the release lists. Failed reads aren't cached.
+
+For 6 hours:
+
+- `--fix`'s upstream status feed (where a missing wheel stands upstream, which the tracker rebuilds nightly), once it
+  has been read and has the expected shape.
+
+And for 1 hour:
+
+- `--fix`'s gap wheel list, once it has been read and has at least one usable entry (short enough to catch freshly
+  published wheels without each CI matrix job having to fetch it). When a cached copy fills none of the run's gaps,
+  wheelgap answers from it if it was fetched less than 5 minutes ago and refreshes it once it is older.
 
 They follow `--no-cache` and `--online` like the other lookups.
 
@@ -92,14 +154,15 @@ points the JSON API lookups at a mirror; see [Pipfile.lock](inputs.md#pipfileloc
 
 ## Which package names leave the run {#pypi-origin}
 
-Four opt-in flags send the names of packages with gaps somewhere other than the index: `--conda-forge` to
-anaconda.org, `--notes` to wheelgap.github.io, `--build-info` to PyPI's file host, for the sdist, and `--suggest` to
-PyPI's JSON API, for the package's list of releases. A name from a private index must never leave the run, so all four
-send a package's name only when wheelgap knows the package is PyPI's. That's one rule, shared by the four, and it holds
-when all of these do:
+Five opt-in flags send the names of packages with gaps somewhere other than the index: `--conda-forge` to
+anaconda.org, `--piwheels` to piwheels.org, `--notes` to wheelgap.github.io, `--build-info` to PyPI's file host, for
+the sdist, and `--suggest` to PyPI's JSON API, for the package's list of releases. `--fix` sends the
+same names as `--suggest`, for the same list of releases (its upgrade lookups; one request per package however many
+of the two flags ask). A name from a private index must never leave the run, so all of them send a package's name
+only when wheelgap knows the package is PyPI's. That's one rule, shared by them all, and it holds when all of these do:
 
 - **Lookups go to pypi.org:** no `--index-url` (or `index-url` in `[tool.wheelgap]`) and no `WHEELGAP_INDEX_URL`
-  pointing at another index. With either, none of the four sends anything, and a note on stderr says so.
+  pointing at another index. With either, none of the five sends anything, and a note on stderr says so.
 - **The package comes from an index:** not a Git, path, URL, editable or conda package, and not one already skipped
   as `private index`.
 - **No other input of the run says otherwise:** when a run has several inputs and any of them places a name
@@ -111,31 +174,74 @@ when all of these do:
   give, such as a path or Git URL line with no name in a requirements file.
 - **And either** its lock records its index as exactly `https://pypi.org/simple` (a `uv.lock` registry or a
   `pylock.toml` index; a `poetry.lock` legacy source or a `pixi.lock` index with that exact URL counts too, except for
-  `--notes`), **or** this run looked it up and found it on pypi.org, and nothing points pip or uv at another index:
-    - **The input names no other index.** That's package names, a requirements file with no `-i`/`--index-url`,
-      `--extra-index-url`, `-f`/`--find-links` or `--no-index` option (in any form pip reads, in it or in the files it
-      pulls in with `-r` and `-c`), a `pyproject.toml` with no index or sources in `[tool.uv]`, `[tool.uv.pip]`,
-      `[tool.poetry]`, `[tool.pdm]` or `[tool.pixi.pypi-options]`, or a `Pipfile.lock` whose sources are all PyPI. A
-      `-c` file that isn't read (a URL or `${VAR}`) or an abbreviated `--requirement`/`--constraint` option counts as
-      naming one.
+  `--notes`), **or** every file its `pdm.lock` entry records is a URL on `files.pythonhosted.org` (https on the
+  default port, with no user or query) whose file name is that release's wheel or sdist (see
+  [`poetry.lock` and `pdm.lock`](#poetry-pdm)), **or** this run looked it up and found it on pypi.org, and nothing
+  points pip or uv at another index:
+    - **The input names no other index.** That's package names, a requirements file with no `-i`/`--index-url`
+      (or `--pypi-url`), `--extra-index-url`, `-f`/`--find-links` or `--no-index` option (in any form pip reads, in
+      it or in the files it pulls in with `-r` and `-c`), a `pyproject.toml` with no index or sources in
+      `[tool.uv]`, `[tool.uv.pip]`, `[tool.poetry]`, `[tool.pdm]` or `[tool.pixi.pypi-options]`, a script whose
+      `# /// script` block has none in its `[tool.uv]`, or a `Pipfile.lock` whose sources are all PyPI.
     - **No `uv.toml`, `pyproject.toml` or `pdm.toml` sets an index** in the input's folder or a folder above it, up to
       the repository root (the first with a `.git`). One that can't be read counts as setting one.
-    - **No environment variable sets one:** `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_FIND_LINKS`,
-      `PIP_NO_INDEX`, `PIP_CONFIG_FILE` (any case after `PIP_`), `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, `UV_INDEX`,
-      `UV_EXTRA_INDEX_URL`, `UV_FIND_LINKS`, `UV_NO_INDEX`, `UV_CONFIG_FILE` or any `UV_INDEX_*`.
+    - **No environment variable sets one:** `PIP_INDEX_URL`, `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`,
+      `PIP_FIND_LINKS`, `PIP_NO_INDEX`, `PIP_CONFIG_FILE` (any case after `PIP_`), `UV_INDEX_URL`,
+      `UV_DEFAULT_INDEX`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, `UV_FIND_LINKS`, `UV_NO_INDEX`, `UV_CONFIG_FILE` or any
+      `UV_INDEX_*`.
 
-So `pdm.lock` entries, `poetry.lock` and `pixi.lock` entries that record no index, `pylock.toml` entries without an
-`index`, and packages from another index are never sent. User and system settings aren't read: a `pip.conf` or
-`pip.ini`, `~/.config/uv/uv.toml`, `/etc/uv/uv.toml` and `.netrc`. If those point pip or uv at a private index, don't
-use these flags (or set one of the variables above).
+So `pdm.lock` entries that record file names only, `poetry.lock` and `pixi.lock` entries that record no index,
+`pylock.toml` entries without an `index`, and packages from another index are never sent. User and system settings
+aren't read: a `pip.conf` or `pip.ini`, `~/.config/uv/uv.toml`, `/etc/uv/uv.toml` and `.netrc`. If those point pip
+or uv at a private index, don't use these flags (or set one of the variables above).
+
+### `poetry.lock` and `pdm.lock` {#poetry-pdm}
+
+Neither lock says which index a PyPI package came from, so wheelgap goes by what each one records (checked against
+Poetry 2.5.2 and PDM 2.29.8):
+
+- **`poetry.lock`:** an entry from PyPI has no `[package.source]` at all, and its `files` keep only `file` and
+  `hash` (Poetry's [locker](https://github.com/python-poetry/poetry/blob/2.5.2/src/poetry/packages/locker.py) drops
+  the URL). Poetry itself always fetches PyPI from pypi.org: its
+  [factory](https://github.com/python-poetry/poetry/blob/2.5.2/src/poetry/factory.py) refuses a `url` for a source
+  named PyPI. But a plugin can swap that repository out, and the lock doesn't show it:
+  [poetry-plugin-pypi-mirror](https://github.com/arcesium/poetry-plugin-pypi-mirror/blob/753fc20a2c41345305344d512da5a725c2790e6c/src/poetry_plugin_pypi_mirror/plugins.py)
+  replaces it with a mirror (`POETRY_PYPI_MIRROR_URL`) and strips the source on purpose, so a lock made through an
+  Artifactory or devpi mirror, which can serve private packages next to PyPI's, looks exactly like a PyPI one.
+  Plugins and Poetry's global config aren't in the project, so wheelgap can't rule them out: a `poetry.lock` entry
+  with no source stays unplaced, and only a legacy source of exactly `https://pypi.org/simple` counts.
+- **`pdm.lock`:** by default each `files` entry is a `file` name and a `hash`, with no index or URL, and the index
+  can come from `pyproject.toml`, `pdm.toml`, PDM's global config or `PDM_PYPI_URL`, which wheelgap can't all see.
+  Those entries stay unplaced. With `pdm lock --static-urls` (`static_urls` in the lock's `strategy`), PDM writes
+  each file's `url` instead ([`format_lockfile`](https://github.com/pdm-project/pdm/blob/2.29.8/src/pdm/project/lockfile/pdmlock.py)).
+  A URL on `files.pythonhosted.org` names a file PyPI hosts. PyPI never reuses a file name and only lets a project
+  upload files with its own name, so when every file of the entry is there, under that release's name, the release
+  is PyPI's and so is the name, whichever index (a proxy, say) listed it. A file anywhere else, or any entry that
+  records a name with no URL, and the package stays unplaced. PDM writes an entry per extras variant, and each has
+  to qualify.
 
 Each flag then adds its own limits:
 
 - **`--conda-forge`** follows the rule as it is, and a note on stderr names the packages it didn't look up.
+- **`--piwheels`** follows the rule as it is, with the same note, looks up only packages with a `linux-armv7l` gap,
+  and is refused with `--offline` (or `offline = true`).
 - **`--suggest`** follows the rule as it is too, with the same note, and is refused with `--offline` (or
   `offline = true`).
 - **`--notes`** takes the recorded-index route only from `uv.lock` and `pylock.toml`, and is off with `--offline`
   (or `offline = true`).
+- **`--fix`** follows the rule as it is, with a note naming the packages it didn't check, and is refused with
+  `--offline` (or `offline = true`). Its gap wheel list is one request that names no package, but it suggests
+  installing from another index, so the rule decides which packages it may suggest that for. Its
+  upstream status feed is one request that names no package too, read only when a package the rule accepts has a
+  gap no newer release fixes, and what it says is shown only for those packages. Its
+  upgrade lookups send the names `--suggest` would, by the same rule, and its section says in one line which packages'
+  releases weren't looked up, and why. The settings it can't read matter more here: pip treats every
+  index alike, so with a private index in `pip.conf` a private package with the same name and version as one on the
+  gap wheel index could install the gap wheel. Don't follow its pip advice in that setup.
+  `wheelgap diff --fix` (and so the Action's `compare-to`) judges names as `wheelgap NEW --fix` does,
+  by the NEW input alone: the OLD input is an earlier copy of the same file, not another input of the run. A NEW
+  given as git's `REF:PATH` can place a name on PyPI only by a recorded index (a `uv.lock` registry, say), so a
+  requirements file read that way sends none.
 - **`--build-info`** is off for the whole run when an environment variable above is set, as well as with
   `--offline`. When the lock records an sdist URL (`uv.lock`, `pylock.toml`), it downloads from that URL only if it's
   on `files.pythonhosted.org` and names that release's sdist, checked against the lock's sha256; otherwise there's no

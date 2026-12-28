@@ -3,9 +3,11 @@
 These read the Markdown sources directly, so they don't need MkDocs installed.
 """
 
+import hashlib
 import importlib.util
 import json
 import re
+import shlex
 from collections import Counter
 from pathlib import Path
 
@@ -19,6 +21,22 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
+
+
+@pytest.mark.parametrize("page", ["index.md", "output.md", "recipes.md"])
+def test_uvproj_text_sample(page, capsys, monkeypatch):
+    text = (DOCS / page).read_text(encoding="utf-8")
+    samples = re.findall(r"<!-- sample: uvproj ([^\n]+) -->\n```text\n(.*?)\n```", text, re.DOTALL)
+    assert len(samples) == 1, f"{page}: expected one marked uvproj text sample"
+    flags, documented = samples[0]
+    monkeypatch.chdir(ROOT / "tests" / "fixtures" / "uvproj")
+    # The lockfile contains all the files to check, and conftest forbids network requests.
+    # The explicit --offline flag would change the example by suppressing the --fix hint.
+    status = cli.main(["uv.lock", *shlex.split(flags)])
+    captured = capsys.readouterr()
+    assert status == 1, captured.err
+    expected = re.sub(r"^wheelgap \S+ ·", f"wheelgap {wheelgap.__version__} ·", documented)
+    assert expected + "\n" == captured.out, f"{page}: replace the sample with:\n```text\n{captured.out}```"
 
 
 def headings(path: Path) -> list[str]:
@@ -92,6 +110,34 @@ def load_schema_hook():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_extra_css_is_linked_with_the_hash_of_the_file(tmp_path):
+    """docs/hooks/asset_versions.py: each extra_css (and extra_javascript) URL ends in ?v= and the first 10 hex of the
+    file's sha256, so a changed stylesheet gets a URL no browser has cached."""
+    spec = importlib.util.spec_from_file_location("asset_versions", DOCS / "hooks" / "asset_versions.py")
+    assert spec and spec.loader
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert "docs/hooks/asset_versions.py" in (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+    (tmp_path / "a.css").write_bytes(b"a{}")
+    (tmp_path / "b.js").write_bytes(b"b()")
+
+    class Script:
+        path = "b.js"
+
+    script = Script()
+    config = {
+        "docs_dir": str(tmp_path),
+        "extra_css": ["a.css", "https://cdn.example/x.css", "a.css?v=old"],
+        "extra_javascript": ["b.js", script],
+    }
+    hook.on_config(config)
+    a, b = (hashlib.sha256(data).hexdigest()[:10] for data in (b"a{}", b"b()"))
+    assert config["extra_css"] == [f"a.css?v={a}", "https://cdn.example/x.css", "a.css?v=old"]
+    assert config["extra_javascript"][0] == f"b.js?v={b}"
+    assert script.path == f"b.js?v={b}"
+    assert hook.versioned("stylesheets/brand.css", DOCS).startswith("stylesheets/brand.css?v=")
 
 
 def test_output_page_renders_every_schema_key():

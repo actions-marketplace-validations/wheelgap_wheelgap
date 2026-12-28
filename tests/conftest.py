@@ -11,6 +11,8 @@ FAKE_INDEX = {
     "winonly": {"311": ["winonly-311-cp313-cp313-win_amd64.whl"]},
     "purewheel": {"3.1": ["purewheel-3.1-py3-none-any.whl"]},
     "nowheels": {"0.9": ["nowheels-0.9.tar.gz"]},
+    # Only an sdist: pip builds it from source on every target (#602).
+    "psycopg2": {"2.9.11": ["psycopg2-2.9.11.tar.gz"]},
     # Wheels for 3.14 on Linux and Windows, but for 3.15 on Windows only: it blocks the move to 3.15 on Linux.
     "newpylag": {
         "1.0": [
@@ -20,6 +22,9 @@ FAKE_INDEX = {
             "newpylag-1.0.tar.gz",
         ]
     },
+    # The newest release is a pre-release with only an sdist; the newest final one has a wheel. --pre in a
+    # requirements file makes pip 26.3 take 2.0rc1 (#634). 1.0 is last, so it's PyPI's "latest".
+    "prelib": {"2.0rc1": ["prelib-2.0rc1.tar.gz"], "1.0": ["prelib-1.0-py3-none-any.whl", "prelib-1.0.tar.gz"]},
     "cp314only": {"1.0": ["cp314only-1.0-cp314-cp314-manylinux_2_17_x86_64.whl"]},  # no sdist: missing on 3.15
     "forked": {"0.9": ["forked-0.9.tar.gz"], "1.0": ["forked-1.0.tar.gz"]},
     "ranged": {
@@ -31,8 +36,56 @@ FAKE_INDEX = {
         "1.0": [{"filename": "pythonranged-1.0-py3-none-any.whl", "requires_python": ">=3.8"}],
         "2.0": [{"filename": "pythonranged-2.0-py3-none-any.whl", "requires_python": ">=3.10"}],
     },
+    # Every file of each release Requires-Python-capped below 3.15: the pure wheel is there, pip just refuses it
+    # (#1077).
+    "capped": {
+        "1.0": [{"filename": "capped-1.0-py3-none-any.whl", "requires_python": "<3.15"}],
+        "2.0": [{"filename": "capped-2.0-py3-none-any.whl", "requires_python": "<3.15"}],
+    },
+    # A newer release that admits 3.15: the upgrade path wins over the cap (#1077).
+    "cappednew": {
+        "1.0": [{"filename": "cappednew-1.0-py3-none-any.whl", "requires_python": "<3.15"}],
+        "2.0": ["cappednew-2.0-py3-none-any.whl"],
+    },
+    # Only some files capped: the cp313 wheel passes Requires-Python and fails the tags instead (#1077).
+    "cappedpartial": {
+        "1.0": [
+            "cappedpartial-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+            {"filename": "cappedpartial-1.0-py3-none-any.whl", "requires_python": "<3.15"},
+        ],
+    },
+    # A capped sdist and no wheel: sdist_only and python_excluded both apply; the cap is the more precise one (#1077).
+    "cappedsdist": {
+        "1.0": [{"filename": "cappedsdist-1.0.tar.gz", "requires_python": "<3.15"}],
+    },
+    # The latest release capped below 3.15, an older one not, and an issue tracker: a bare name resolves apart (#1080).
+    "cappedlinks": {
+        "1.0": ["cappedlinks-1.0-py3-none-any.whl"],
+        "2.0": [{"filename": "cappedlinks-2.0-py3-none-any.whl", "requires_python": "<3.15"}],
+        "_project_urls": {"Issues": "https://github.com/example/cappedlinks/issues"},
+    },
+    # A capped cp39-only wheel: lifting the cap alone wouldn't install it on 3.15 either, so a wheel is still the ask.
+    "cappedcp39": {
+        "1.0": [{"filename": "cappedcp39-1.0-cp39-cp39-manylinux_2_17_x86_64.whl", "requires_python": "<3.10"}],
+    },
     "yanked": {"1.0": [{"filename": "yanked-1.0-py3-none-any.whl", "yanked": True}]},
     "halfyanked": {"2.0": [{"filename": "halfyanked-2.0-py3-none-any.whl", "yanked": True}, "halfyanked-2.0.tar.gz"]},
+    # Distinct sha256 digests, as PyPI's JSON API gives them, for requirements that pin --hash (#633).
+    "hashpkg": {
+        "1.0": [
+            {"filename": "hashpkg-1.0-cp313-cp313-manylinux_2_17_x86_64.whl", "digests": {"sha256": "1" * 64}},
+            {"filename": "hashpkg-1.0-cp313-cp313-win_amd64.whl", "digests": {"sha256": "2" * 64}},
+            {"filename": "hashpkg-1.0.tar.gz", "digests": {"sha256": "3" * 64}},
+        ],
+    },
+    # A mirror that gives no digests for some files: pip checks those after the download.
+    "halfhashed": {
+        "1.0": [
+            {"filename": "halfhashed-1.0-cp313-cp313-manylinux_2_17_x86_64.whl"},
+            {"filename": "halfhashed-1.0-cp313-cp313-win_amd64.whl", "digests": {"sha256": "5" * 64}},
+            {"filename": "halfhashed-1.0.tar.gz", "digests": {"sha256": "6" * 64}},
+        ],
+    },
     # Only Linux wheels for a newer glibc / musl / macOS than a flag can lower the floor to: fine at the defaults,
     # source with --glibc 2.28 (e.g. RHEL 8), --musl 1.1 or --macos 13.0 (diff tests; #286).
     "glibclag": {
@@ -97,6 +150,46 @@ FAKE_INDEX = {
             "distpkg-1.0.tar.gz",
         ],
     },
+    # --fix, upgrade first: on 3.14t, 1.0 builds from source; 1.1's wheel is yanked, 1.2's Requires-Python leaves 3.14
+    # out and 2.0rc1 is a pre-release, so none of those counts; 1.3 adds a Windows on ARM wheel, 1.4 Windows x64 too.
+    "fixme": {
+        "1.0": ["fixme-1.0.tar.gz"],
+        "1.1": [{"filename": "fixme-1.1-py3-none-any.whl", "yanked": True}, "fixme-1.1.tar.gz"],
+        "1.2": [{"filename": "fixme-1.2-py3-none-any.whl", "requires_python": "<3.14"}, "fixme-1.2.tar.gz"],
+        "1.3": ["fixme-1.3-cp314-cp314t-win_arm64.whl", "fixme-1.3.tar.gz"],
+        "2.0rc1": ["fixme-2.0rc1-py3-none-any.whl", "fixme-2.0rc1.tar.gz"],
+        "1.4": [
+            "fixme-1.4-cp314-cp314t-win_arm64.whl",
+            "fixme-1.4-cp314-cp314t-win_amd64.whl",
+            "fixme-1.4.tar.gz",
+        ],
+    },
+    # 2.0 has the CPython 3.14 Linux wheel 1.0 lacks, but none for 3.13 (its Requires-Python leaves 3.13 out): pip
+    # can't take it on 3.13, while uv may lock 1.0 for 3.13 and 2.0 for 3.14 (a fork per Python).
+    "pyfork": {
+        "1.0": ["pyfork-1.0-cp313-cp313-manylinux_2_17_x86_64.whl", "pyfork-1.0.tar.gz"],
+        "2.0": [
+            {"filename": "pyfork-2.0-cp314-cp314-manylinux_2_17_x86_64.whl", "requires_python": ">=3.14"},
+            {"filename": "pyfork-2.0.tar.gz", "requires_python": ">=3.14"},
+        ],
+    },
+    # Only an abi3 wheel for Windows on ARM: no use on free-threaded Python (--fix's "no fix yet" says so).
+    "abi3only": {
+        "1.0": ["abi3only-1.0-cp312-abi3-win_arm64.whl", "abi3only-1.0.tar.gz"],
+        "_project_urls": {"Issues": "https://github.com/example/abi3only/issues"},
+    },
+    "gapwithissues": {
+        "1.0": ["gapwithissues-1.0.tar.gz"],
+        "_project_urls": {"Issues": "https://github.com/example/gapwithissues/issues"},
+    },
+    "gapwithhome": {
+        "1.0": ["gapwithhome-1.0.tar.gz"],
+        "_home_page": "https://github.com/example/gapwithhome",
+    },
+    "gapinsecure": {
+        "1.0": ["gapinsecure-1.0.tar.gz"],
+        "_project_urls": {"Issues": "http://insecure.example.com/issues"},
+    },
 }
 
 
@@ -121,6 +214,70 @@ FAKE_CONDA_FORGE: dict[str, list[dict] | Exception] = {
         conda_file("0.8", "linux-ppc64le", *cp(13)),  # another version
     ],
     "winonly": [conda_file("311", "noarch", "python >=3.10", "python")],
+}
+
+
+def piwheels_file(
+    filename: str, builder_abi: str = "cp313", platform: str = "linux_armv7l", apt: list[str] | None = None
+) -> dict:
+    return {
+        "file_url": f"/simple/{filename.split('-')[0]}/{filename}",
+        "filehash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "filesize": 123456,
+        "builder_abi": builder_abi,
+        "file_abi_tag": "none",
+        "platform": platform,
+        "requires_python": None,
+        "apt_dependencies": apt or [],
+        "pip_dependencies": [],
+    }
+
+
+def piwheels_data(name: str, releases: dict[str, dict]) -> dict:
+    return {
+        "package": name,
+        "summary": f"{name} on piwheels",
+        "pypi_url": f"https://pypi.org/project/{name}/",
+        "piwheels_url": f"https://www.piwheels.org/project/{name}/",
+        "releases": releases,
+    }
+
+
+FAKE_PIWHEELS: dict[str, dict | Exception] = {
+    "nowheels": piwheels_data(
+        "nowheels",
+        {
+            "0.9": {
+                "released": "2026-10-01 12:00:00",
+                "prerelease": False,
+                "yanked": False,
+                "skip_reason": "",
+                "files": {
+                    "nowheels-0.9-cp313-cp313-linux_armv7l.whl": piwheels_file(
+                        "nowheels-0.9-cp313-cp313-linux_armv7l.whl", "cp313", "linux_armv7l", ["libc6", "libssl3"]
+                    ),
+                    # piwheels' armv6l builds, for Raspberry Pi Zero and 1: no armv7l target accepts them.
+                    "nowheels-0.9-cp313-cp313-linux_armv6l.whl": piwheels_file(
+                        "nowheels-0.9-cp313-cp313-linux_armv6l.whl", "cp313", "linux_armv6l", ["libc6", "libssl3"]
+                    ),
+                    "nowheels-0.9-cp312-cp312-linux_armv7l.whl": piwheels_file(
+                        "nowheels-0.9-cp312-cp312-linux_armv7l.whl", "cp312", "linux_armv7l", ["libssl3", "libc6"]
+                    ),
+                },
+            },
+            "0.8": {
+                "released": "2026-09-01 12:00:00",
+                "prerelease": False,
+                "yanked": False,
+                "skip_reason": "",
+                "files": {
+                    "nowheels-0.8-cp313-cp313-linux_armv7l.whl": piwheels_file(
+                        "nowheels-0.8-cp313-cp313-linux_armv7l.whl", "cp313", "linux_armv7l"
+                    ),
+                },
+            },
+        },
+    ),
 }
 
 
@@ -222,6 +379,11 @@ class FakeTracker:
         self.calls: list[str] = []  # the URLs asked for
         self.options: list[tuple[float, int]] = []  # (timeout, attempts) of each request
         self.respond = None  # a function of the name that answers instead (it may raise or sleep)
+        # The package list (pypi.fetch_tracker_packages) the report's tracker links read: names, or an exception to
+        # raise. Empty, so no links, unless a test sets it; served in the live file's shape
+        # (tests/fixtures/tracker-packages.json).
+        self.packages: list[str] | BaseException = []
+        self.package_list_calls = 0
 
     def add(self, name: str, *notes: dict, version: str = "1.0", builds: object = None) -> None:
         """A package file with these notes and, unless `builds` is None, these build lab results."""
@@ -243,14 +405,25 @@ class FakeTracker:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         return self.files[name]
 
+    def fetch_packages(self, timeout=5.0):
+        self.package_list_calls += 1
+        if isinstance(self.packages, BaseException):
+            raise self.packages
+        targets = [{"label": "3.14 linux-x86_64", "python": "3.14", "platform": "linux-x86_64"}]
+        doc = {"schema": 1, "generated": "2026-12-07T00:00:00+00:00", "wheelgap": "0.19.0", "targets": targets}
+        return {**doc, "packages": {name: "1.0" for name in self.packages}}
+
 
 @pytest.fixture(autouse=True)
 def tracker(monkeypatch) -> FakeTracker:
-    """Every test gets a fake tracker with no files (each lookup is a 404), so --notes never reaches the network.
-    fake_pypi serves it too; a test that patches pypi.fetch_json itself gets no notes."""
+    """Every test gets a fake tracker with no files (each lookup is a 404) and an empty package list, so --notes and
+    the tracker links never reach the network. fake_pypi serves it too; a test that patches pypi.fetch_json itself
+    gets no notes."""
     from wheelgap import notes, pypi
 
     fake, real = FakeTracker(), pypi.fetch_json
+    fake.real_fetch_packages = pypi.fetch_tracker_packages  # type: ignore[attr-defined]  # for a test of the fetch
+    monkeypatch.setattr(pypi, "fetch_tracker_packages", fake.fetch_packages)
 
     def fetch_json(url, timeout=20.0, attempts=4, max_bytes=None, deadline=None):
         if url.startswith(notes.TRACKER + "/"):
@@ -258,6 +431,67 @@ def tracker(monkeypatch) -> FakeTracker:
         return real(url, timeout, attempts, max_bytes, deadline)
 
     monkeypatch.setattr(pypi, "fetch_json", fetch_json)
+    return fake
+
+
+class FakeGapWheels:
+    """The gap wheel list --fix reads (pypi.fetch_gap_wheels), served in place of wheelgap.github.io."""
+
+    def __init__(self):
+        self.doc: object = {"schema": 1, "wheels": []}  # what the fetch returns, or an exception it raises
+        self.calls = 0
+
+    def add(self, name: str, version: str, wheel: str, **fields) -> None:
+        entry = {"name": name, "version": version, "wheel": wheel, "sha256": "ab" * 32, **fields}
+        self.doc["wheels"].append(entry)  # type: ignore[index]
+
+    def fetch(self, timeout=10.0):
+        self.calls += 1
+        if isinstance(self.doc, BaseException):
+            raise self.doc
+        return self.doc
+
+
+@pytest.fixture(autouse=True)
+def gap_wheels(monkeypatch) -> FakeGapWheels:
+    """Every test gets an empty gap wheel list, so --fix never reaches the network; .calls counts the fetches."""
+    from wheelgap import pypi
+
+    fake = FakeGapWheels()
+    fake.real = pypi.fetch_gap_wheels  # type: ignore[attr-defined]  # for a test of the fetch itself
+    monkeypatch.setattr(pypi, "fetch_gap_wheels", fake.fetch)
+    return fake
+
+
+class FakeUpstreamStatus:
+    """The upstream status feed --fix reads (pypi.fetch_upstream_status), served in place of the tracker's."""
+
+    def __init__(self):
+        self.doc: object = {"schema": 1, "packages": {}}  # what the fetch returns, or an exception it raises
+        self.calls = 0
+
+    def add(self, name: str, target: str, state: str, *, package: dict | None = None, **fields) -> None:
+        """One package's state for a target key ("3.14t" or "3.14t win-arm64"); `package`: its own fields."""
+        entry = self.doc["packages"].setdefault(name, {"targets": {}})  # type: ignore[index]
+        entry.update(package or {})
+        entry["targets"][target] = {"state": state, **fields}
+
+    def fetch(self, timeout=10.0):
+        self.calls += 1
+        if isinstance(self.doc, BaseException):
+            raise self.doc
+        return self.doc
+
+
+@pytest.fixture(autouse=True)
+def upstream_status(monkeypatch) -> FakeUpstreamStatus:
+    """Every test gets an empty upstream status feed, so --fix never reaches the network; .calls counts the
+    fetches."""
+    from wheelgap import pypi
+
+    fake = FakeUpstreamStatus()
+    fake.real = pypi.fetch_upstream_status  # type: ignore[attr-defined]  # for a test of the fetch itself
+    monkeypatch.setattr(pypi, "fetch_upstream_status", fake.fetch)
     return fake
 
 
@@ -281,13 +515,23 @@ def fake_pypi(monkeypatch, tracker):
             if isinstance(conda, Exception):
                 raise conda
             return {"files": conda}
+        if url.startswith("https://www.piwheels.org/project/"):
+            assert max_bytes is not None, "piwheels.org answers can be large: cap them"
+            name = url.removeprefix("https://www.piwheels.org/project/").split("/")[0]
+            piw = FAKE_PIWHEELS.get(name)
+            if piw is None:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if isinstance(piw, Exception):
+                raise piw
+            return piw
         # Served at whatever WHEELGAP_INDEX_URL points at, so tests can assert which index was asked.
         parts = url.removeprefix(pypi.index_url() + "/").removesuffix("/json").split("/")
         name = parts[0]
         if name not in FAKE_INDEX:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         versions = FAKE_INDEX[name]
-        version = parts[1] if len(parts) > 1 else next(reversed(versions))
+        version_keys = [v for v in versions if not v.startswith("_")]
+        version = parts[1] if len(parts) > 1 else (version_keys[-1] if version_keys else "1.0")
         files = versions.get(version)
         if files is None:
             raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
@@ -299,9 +543,14 @@ def fake_pypi(monkeypatch, tracker):
                 for e in (f if isinstance(f, dict) else {"filename": f} for f in fs)
             ]
 
-        data = {"info": {"version": version}, "urls": entries(files)}
+        info = {"version": version}
+        if "_project_urls" in versions:
+            info["project_urls"] = versions["_project_urls"]
+        if "_home_page" in versions:
+            info["home_page"] = versions["_home_page"]
+        data = {"info": info, "urls": entries(files)}
         if len(parts) == 1:  # the project endpoint lists every release, like PyPI
-            data["releases"] = {v: entries(fs) for v, fs in versions.items()}
+            data["releases"] = {v: entries(fs) for v, fs in versions.items() if not v.startswith("_")}
         return data
 
     monkeypatch.setattr(pypi, "fetch_json", fetch_json)
@@ -311,13 +560,15 @@ def fake_pypi(monkeypatch, tracker):
 def _simple_files(name):
     """Every file of every version in one flat list, like a PEP 691 project page."""
     files = []
-    for fs in FAKE_INDEX[name].values():
+    for version, fs in FAKE_INDEX[name].items():
+        if version.startswith("_"):  # _project_urls, _home_page: metadata, not a release
+            continue
         for f in fs:
             entry = f if isinstance(f, dict) else {"filename": f}
             item = {
                 "filename": entry["filename"],
                 "url": f"https://files.example/{entry['filename']}",
-                "hashes": {},
+                "hashes": entry.get("digests", {}),
             }
             if entry.get("yanked"):
                 item["yanked"] = True  # PEP 592: a bool or a reason string

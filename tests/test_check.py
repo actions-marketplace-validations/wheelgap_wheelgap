@@ -1,6 +1,18 @@
-from wheelgap.check import Status, check, marker_holds, status_for
+import pytest
+from conftest import FAKE_INDEX
+
+from wheelgap.check import (
+    ConflictWorld,
+    Status,
+    check,
+    lock_environments_label,
+    lock_environments_note,
+    marker_holds,
+    pdm_target_value,
+    status_for,
+)
 from wheelgap.pypi import fill_all
-from wheelgap.sources import Package, Source, load_inputs
+from wheelgap.sources import Package, Source, load_inputs, requirement_to_package
 from wheelgap.targets import build_targets
 
 
@@ -220,6 +232,83 @@ def test_requirements_against_fake_index(fixtures, fake_pypi):
     assert not any("localpkg" in c for c in fake_pypi)
 
 
+def test_range_whose_newest_release_lacks_a_file_is_unknown(fake_pypi, monkeypatch):
+    # pip would install rangefall 1.0 here, so a range's newest release without a file is `unknown`, not `missing`.
+    # The newest release has a wheel for Windows only (#929): a range that takes it has no Linux file.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "rangefall",
+        {
+            "1.0": ["rangefall-1.0-cp313-cp313-manylinux_2_17_x86_64.whl"],
+            "2.0": ["rangefall-2.0-cp313-cp313-win_amd64.whl"],
+        },
+    )
+    (lin,) = build_targets(["3.13"], ["linux-x86_64"])
+    ranged = requirement_to_package("rangefall>=1.0", "requirements.txt")
+    pinned = requirement_to_package("rangefall==2.0", "requirements.txt")
+    fill_all([ranged, pinned])
+    ranged_row, pinned_row = check([Source("x", [ranged, pinned])], [lin])
+    assert ranged_row.results[lin] is Status.UNKNOWN
+    assert "older release" in ranged_row.unknown_reasons[lin]
+    assert pinned_row.results[lin] is Status.MISSING
+
+
+def test_only_binary_range_whose_newest_release_has_only_an_sdist_is_unknown(fake_pypi, monkeypatch):
+    # --only-binary makes pip skip the newest release's sdist, so an older release with a wheel may install (#929).
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "sdistfall",
+        {
+            "1.0": ["sdistfall-1.0-cp313-cp313-manylinux_2_17_x86_64.whl"],
+            "2.0": ["sdistfall-2.0.tar.gz"],
+        },
+    )
+    (lin,) = build_targets(["3.13"], ["linux-x86_64"])
+    ranged = requirement_to_package("sdistfall>=1.0", "requirements.txt")
+    ranged.only_binary = True
+    fill_all([ranged])
+    (row,) = check([Source("x", [ranged])], [lin])
+    assert row.results[lin] is Status.UNKNOWN
+    assert "older release" in row.unknown_reasons[lin]
+
+
+def test_range_whose_newest_release_has_an_sdist_it_cannot_build_stays_missing(fake_pypi, monkeypatch):
+    # pip still takes that sdist and fails to build it on Pyodide, so no older release is installed instead (#929).
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "sdistfall",
+        {
+            "1.0": ["sdistfall-1.0-cp313-cp313-manylinux_2_17_x86_64.whl"],
+            "2.0": ["sdistfall-2.0.tar.gz"],
+        },
+    )
+    (py,) = build_targets(["3.13"], ["pyodide"])
+    ranged = requirement_to_package("sdistfall>=1.0", "requirements.txt")
+    fill_all([ranged])
+    (row,) = check([Source("x", [ranged])], [py])
+    assert row.results[py] is Status.MISSING
+
+
+def test_uv_lock_pin_without_a_file_for_a_target_stays_missing(tmp_path):
+    # A lockfile pins its version, so a target with no file for it is missing, not unknown (#929).
+    (tmp_path / "uv.lock").write_text(
+        """
+version = 1
+
+[[package]]
+name = "pinfall"
+version = "2.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/pinfall-2.0-cp313-cp313-win_amd64.whl", hash = "sha256:00" }]
+""",
+        encoding="utf-8",
+    )
+    (src,) = load_inputs([str(tmp_path)])
+    (lin,) = build_targets(["3.13"], ["linux-x86_64"])
+    (row,) = [r for r in check([src], [lin]) if r.package.name == "pinfall"]
+    assert row.results[lin] is Status.MISSING
+
+
 def test_lookup_errors_are_unknown(fake_pypi):
     pkgs = [Package("doesnotexist", "1.0"), Package("fastlib", "9.9")]
     fill_all(pkgs)
@@ -271,6 +360,27 @@ def test_markers_wheelgap_cannot_know_count_as_needed():
     for marker in ("extra == 'extra-7-proj-cu124'", "platform_release >= '20.0'", "'docs' in dependency_groups"):
         assert marker_holds(marker, t), marker
     assert not marker_holds("sys_platform == 'win32'", t)
+
+
+def test_uv_conflict_items_decide_markers_given_which_are_on():
+    lin, mac = build_targets(["3.13"], ["linux-x86_64", "macos-arm64"])
+    unsloth, vllm = "extra-9-agentbook-unsloth", "extra-9-agentbook-vllm"
+    known = frozenset({unsloth, vllm})
+    # bojieli/ai-agent-book's browser-use -> pyobjc edge: lowercase 'darwin' never matches platform_system, and the
+    # other clause needs both sides of the unsloth/vllm conflict, so no install of the lock has pyobjc.
+    pyobjc = f"platform_system == 'darwin' or (extra == '{unsloth}' and extra == '{vllm}')"
+    for on in (frozenset(), frozenset({unsloth}), frozenset({vllm})):
+        world = ConflictWorld(on, known)
+        assert not marker_holds(pyobjc, lin, extras=frozenset(), conflicts=world)
+        assert not marker_holds(pyobjc, mac, extras=frozenset(), conflicts=world)
+    assert marker_holds(pyobjc, mac, extras=frozenset())  # without the conflicts: unknown, so counted
+    torch = f"sys_platform != 'darwin' and extra != '{unsloth}'"
+    assert marker_holds(torch, lin, extras=frozenset(), conflicts=ConflictWorld(frozenset({vllm}), known))
+    assert not marker_holds(torch, lin, extras=frozenset(), conflicts=ConflictWorld(frozenset({unsloth}), known))
+    # A name that isn't one of the lock's conflict items stays unknown.
+    assert marker_holds(
+        "extra == 'extra-3-foo-x1'", mac, extras=frozenset(), conflicts=ConflictWorld(frozenset(), known)
+    )
 
 
 def test_platform_machine_is_unknown_on_32bit_x86():
@@ -358,16 +468,24 @@ def test_marker_values_with_quotes_are_not_misread(monkeypatch):
     assert marker_holds("""sys_platform != 'x" and sys_platform == "win32'""", lin)
 
 
-def test_explain_plain_linux_wheel_on_musl_and_ordering():
+@pytest.mark.parametrize("platform", ["musl-x86_64", "musl-aarch64", "musl-armv7l"])
+def test_plain_linux_wheel_counts_on_musl(platform):
+    # pip on Alpine lists linux_<arch> among its tags (packaging 26.3's tags._linux_platforms), and uv does too
+    # (crates/uv-platform-tags/src/tags.rs, 0.13.9): PyTorch's torch-1.10.2+cpu-cp39-cp39-linux_x86_64.whl installs.
+    (musl,) = build_targets(["3.9"], [platform])
+    arch = platform.removeprefix("musl-")
+    assert status_for([f"torch-1.10.2+cpu-cp39-cp39-linux_{arch}.whl"], musl) is Status.WHEEL
+    assert status_for(["torch-1.10.2+cpu-cp39-cp39-linux_s390x.whl"], musl) is Status.MISSING  # another arch
+
+
+def test_explain_ordering_on_musl():
     from wheelgap.check import explain, rejection
 
     (musl,) = build_targets(["3.13"], ["musl-armv7l"])
-    assert rejection("grpcio-1.85.1-cp313-cp313-linux_armv7l.whl", musl) == (
-        "linux_armv7l is a plain Linux (glibc) build; wheelgap only counts musllinux wheels for musl"
-    )
-    files = ["x-1-cp313-abi3-macosx_11_0_universal2.whl", "x-1-cp313-cp313-linux_armv7l.whl"]
+    assert rejection("grpcio-1.85.1-cp313-cp313-linux_aarch64.whl", musl) == "linux_aarch64 doesn't match musl-armv7l"
+    files = ["x-1-cp313-abi3-macosx_11_0_universal2.whl", "x-1-cp312-cp312-linux_armv7l.whl"]
     # The same-arch Linux wheel comes first; a macOS universal2 wheel isn't "same arch" on Linux.
-    assert [f for f, _ in explain(files, musl)][0] == "x-1-cp313-cp313-linux_armv7l.whl"
+    assert [f for f, _ in explain(files, musl)][0] == "x-1-cp312-cp312-linux_armv7l.whl"
 
 
 def test_mobile_explain_reasons_and_sdists():
@@ -461,3 +579,101 @@ def test_status_for_and_explain_with_format_control():
     ]
     lines_only_bin = explain_lines(files, win, only_binary=True)
     assert any("--only-binary forbids building from source" in line for line in lines_only_bin)
+
+
+@pytest.mark.parametrize(
+    "entry,python,platform,expected",
+    [
+        ({"requires_python": "==3.13.*", "platform": "manylinux_2_40_x86_64"}, "3.13", "linux-x86_64", True),
+        ({"requires_python": "==3.13.*", "platform": "manylinux_2_40_x86_64"}, "3.14", "linux-x86_64", False),
+        ({"requires_python": "==3.13.*", "platform": "manylinux_2_40_x86_64"}, "3.13", "linux-aarch64", False),
+        ({"requires_python": "==3.13.*", "platform": "manylinux_2_40_x86_64"}, "3.13", "musl-x86_64", False),
+        ({"requires_python": ">=3.10", "platform": "manylinux_2_17_x86_64"}, "3.13", "linux-x86_64", True),
+        ({"requires_python": ">=3.10", "platform": "manylinux_2_17_i686"}, "3.13", "linux-i686", True),
+        ({"requires_python": ">=3.10", "platform": "alpine"}, "3.13", "musl-x86_64", True),
+        ({"requires_python": ">=3.10", "platform": "musllinux_1_2_aarch64"}, "3.13", "musl-aarch64", True),
+        ({"requires_python": ">=3.10", "platform": "windows"}, "3.13", "win-amd64", True),
+        ({"requires_python": ">=3.10", "platform": "windows"}, "3.13", "win32", False),
+        ({"requires_python": ">=3.10", "platform": "windows_x86"}, "3.13", "win32", True),
+        ({"requires_python": ">=3.10", "platform": "windows_arm64"}, "3.13", "win-arm64", True),
+        ({"requires_python": ">=3.10", "platform": "macos"}, "3.13", "macos-arm64", True),
+        ({"requires_python": ">=3.10", "platform": "macos_26_0_arm64"}, "3.13", "macos-arm64", True),  # HIGHER
+        ({"requires_python": ">=3.10", "platform": "macos_x86_64"}, "3.13", "macos-arm64", False),
+        ({"requires_python": ">=3.10", "platform": "freebsd_14_x86_64"}, "3.13", "linux-x86_64", False),
+        ({"requires_python": ">=3.10", "platform": "linux"}, "3.13", "pyodide", False),
+        ({"requires_python": ">=3.10", "platform": "emscripten_wasm32"}, "3.13", "pyodide", None),
+        ({"requires_python": ">=3.10", "platform": "nonsense"}, "3.13", "linux-x86_64", None),
+        ({"requires_python": ">=3.10", "platform": "linux_sparc"}, "3.13", "linux-x86_64", None),
+        ({"requires_python": ">=3.10", "implementation": "cpython"}, "3.14", "linux-x86_64", True),
+        ({"requires_python": ">=3.10", "implementation": "cpython"}, "3.14t", "linux-x86_64", False),
+        (
+            {"requires_python": ">=3.10", "implementation": "cpython", "gil_disabled": True},
+            "3.14t",
+            "macos-arm64",
+            True,
+        ),
+        ({"requires_python": ">=3.10", "implementation": "pypy"}, "3.13", "linux-x86_64", False),
+        ({"requires_python": ">=3.10", "implementation": "jython"}, "3.13", "linux-x86_64", None),
+        ({"requires_python": ">=3.10", "gil_disabled": True}, "3.13", "linux-x86_64", True),  # needs implementation
+        ({"requires_python": ">=3.10", "platform": "linux"}, "3.14t", "linux-x86_64", True),
+        ({"requires_python": ">=3.13.2"}, "3.13", "linux-x86_64", None),  # 3.13.0 no, 3.13.5 yes
+        ({"requires_python": "!=3.13.2"}, "3.13", "linux-x86_64", None),
+        ({"requires_python": ">=3.13.2"}, "3.14", "linux-x86_64", True),
+        ({"requires_python": "<3.13"}, "3.13", "linux-x86_64", False),
+        ({"requires_python": ""}, "3.9", "linux-x86_64", True),
+        ({"requires_python": "not a specifier"}, "3.13", "linux-x86_64", None),
+        ({"platform": "linux"}, "3.13", "linux-x86_64", None),  # PDM can't read it without requires_python
+        ({"requires_python": ">=3.10", "libc": "glibc"}, "3.13", "linux-x86_64", None),  # a key PDM 2.29 lacks
+    ],
+)
+def test_pdm_target_value(entry, python, platform, expected):
+    (target,) = build_targets([python], [platform])
+    assert pdm_target_value(entry, target) is expected
+
+
+def test_lock_environments_label_names_several_locks():
+    uv = Source("uv.lock", supported_markers=["sys_platform == 'linux'"])
+    pdm = Source("pdm.lock", pdm_targets=[{"requires_python": ">=3.10", "platform": "linux"}])
+    assert lock_environments_label([uv]) == "uv.lock is locked for `[tool.uv] environments` only"
+    assert lock_environments_label([uv, pdm, Source("pylock.toml")]) == (
+        "uv.lock and pdm.lock are each locked for `[tool.uv] environments` or `pdm lock` targets only"
+    )
+    (lin,) = build_targets(["3.13"], ["linux-x86_64"])
+    assert lock_environments_note([uv, pdm], ["win-amd64"], [lin], "default targets").endswith(
+        "which leave out win-amd64: checking the default targets they all cover (linux-x86_64)"
+    )
+
+
+def test_range_whose_older_releases_have_no_file_here_stays_missing(fake_pypi, monkeypatch):
+    # The older release has a wheel for macOS only, so on Linux pip has nothing to fall back to (#929).
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "nofallback",
+        {
+            "1.0": ["nofallback-1.0-cp313-cp313-macosx_11_0_arm64.whl"],
+            "2.0": ["nofallback-2.0-cp313-cp313-win_amd64.whl"],
+        },
+    )
+    (lin,) = build_targets(["3.13"], ["linux-x86_64"])
+    ranged = requirement_to_package("nofallback>=1.0", "requirements.txt")
+    fill_all([ranged])
+    (row,) = check([Source("x", [ranged])], [lin])
+    assert row.results[lin] is Status.MISSING
+    assert lin not in row.unknown_reasons
+
+
+def test_range_whose_older_release_builds_here_is_unknown(fake_pypi, monkeypatch):
+    # pip falls back to 1.0's sdist on Linux and builds it, so the install may work: not `missing` (#929).
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "sdistback",
+        {
+            "1.0": ["sdistback-1.0.tar.gz"],
+            "2.0": ["sdistback-2.0-cp313-cp313-win_amd64.whl"],
+        },
+    )
+    (lin,) = build_targets(["3.13"], ["linux-x86_64"])
+    ranged = requirement_to_package("sdistback>=1.0", "requirements.txt")
+    fill_all([ranged])
+    (row,) = check([Source("x", [ranged])], [lin])
+    assert row.results[lin] is Status.UNKNOWN

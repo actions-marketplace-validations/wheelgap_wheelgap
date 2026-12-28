@@ -5,12 +5,147 @@ from inspect import signature
 
 import pytest
 from test_deps import LIN, WIN, index  # noqa: F401  # index: test_deps' fake JSON API, a fixture
+from test_uv_selection import pdm_groups, poetry_extras, poetry_groups  # noqa: F401
 
 import wheelgap
 from wheelgap import Status
 from wheelgap.cli import main
 from wheelgap.pyodide import PyodideLockError, load_pyodide_lock
 from wheelgap.sources import SourceError
+
+
+@pytest.mark.parametrize(
+    "kwargs,flags",
+    [
+        ({"no_dev": True}, ["--no-dev"]),
+        ({"extras": ["API"]}, ["--extra", "API"]),
+        ({"all_extras": True}, ["--all-extras"]),
+        ({"groups": ["docs"]}, ["--group", "docs"]),
+        ({"only_groups": ["docs"]}, ["--only-group", "docs"]),
+        ({"extras": ["api"], "no_dev": True}, ["--extra", "api", "--no-dev"]),
+    ],
+)
+def test_lockfile_api_selection_matches_cli(fixtures, capsys, fake_pypi, kwargs, flags):
+    path = fixtures / "uvselect"
+    results = wheelgap.check_lockfile(path, wheelgap.make_targets("3.13", "linux-x86_64"), offline=True, **kwargs)
+    main([str(path), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--json", *flags])
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert {r.name: r.statuses[next(iter(r.statuses))].value for r in results} == {
+        p["name"]: p["results"]["linux-x86_64"] for p in packages
+    }
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize("fixture", ["poetry_groups", "pdm_groups", "poetry_extras"])
+@pytest.mark.parametrize(
+    "kwargs,flags", [({"no_dev": True}, ["--no-dev"]), ({"only_groups": ["dev"]}, ["--only-group", "dev"])]
+)
+def test_other_lockfile_api_selection_matches_cli(request, fixture, kwargs, flags, capsys, fake_pypi):
+    path = request.getfixturevalue(fixture)
+    results = wheelgap.check_lockfile(path, wheelgap.make_targets("3.13", "linux-x86_64"), offline=True, **kwargs)
+    main([str(path), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--json", *flags])
+    assert {r.name for r in results} == {p["name"] for p in json.loads(capsys.readouterr().out)["packages"]}
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize(
+    "kwargs,flags",
+    [
+        ({"extras": ["Fancy_Name"], "only_groups": ["main"]}, ["--extra", "Fancy_Name", "--only-group", "main"]),
+        ({"all_extras": True}, ["--all-extras"]),
+    ],
+)
+def test_poetry_api_extras_match_cli(poetry_extras, capsys, fake_pypi, kwargs, flags):  # noqa: F811
+    results = wheelgap.check_lockfile(
+        poetry_extras, wheelgap.make_targets("3.13", "linux-x86_64"), offline=True, **kwargs
+    )
+    main([str(poetry_extras), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--json", *flags])
+    assert {r.name for r in results} == {p["name"] for p in json.loads(capsys.readouterr().out)["packages"]}
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize("script", [False, True])
+@pytest.mark.parametrize("kwargs", [{"no_dev": True}, {"only_groups": ["test"], "all_extras": True}])
+def test_api_selection_rejects_invalid_project_and_script_selectors(fake_pypi, tmp_path, script, kwargs):
+    path = tmp_path / ("example.py" if script else "pyproject.toml")
+    path.write_text(
+        '# /// script\n# dependencies=["purewheel"]\n# ///\n'
+        if script
+        else '[project]\ndependencies=["purewheel"]\n[dependency-groups]\ntest=[]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(SourceError, match="doesn't apply|cannot be combined"):
+        wheelgap.check_lockfile(path, [WIN], deps=True, **kwargs)
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize("only", [False, True])
+def test_api_selects_pyproject_groups_and_extras_before_resolving(index, tmp_path, only):  # noqa: F811
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\nname="demo"\ndependencies=["plain"]\n[project.optional-dependencies]\n'
+        'crypto=["lib[crypto]"]\n[dependency-groups]\ntest=["a"]\n',
+        encoding="utf-8",
+    )
+    kwargs = {"only_groups": iter(["test"])} if only else {"groups": iter(["test"]), "extras": iter(["crypto"])}
+    names = {r.name for r in wheelgap.check_lockfile(path, [LIN], deps=True, **kwargs)}
+    assert names == ({"a", "c"} if only else {"plain", "lib", "crypt", "a", "c"})
+
+
+def test_api_selects_groups_only_pyproject(index, tmp_path):  # noqa: F811
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[dependency-groups]\ntest=["app"]\n', encoding="utf-8")
+    assert {r.name for r in wheelgap.check_lockfile(path, [LIN], deps=True, only_groups=["test"])} == {
+        "app",
+        "lib",
+        "crypt",
+    }
+
+
+def test_api_pyproject_groups_error_lists_only_valid_group_names(fake_pypi, tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[dependency-groups]\ntest = ["app"]\n"a\\nrun this instead" = []\n"\\u001b[2J" = []\n', encoding="utf-8"
+    )
+    with pytest.raises(SourceError, match="pick one with groups or only_groups: test$") as excinfo:
+        wheelgap.check_lockfile(path, [LIN], deps=True)
+    assert "run this instead" not in str(excinfo.value) and str(excinfo.value).isprintable()
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize("kwargs", [{"no_dev": True}, {"extras": ["x"]}, {"groups": ["x"]}])
+def test_api_selection_refuses_unsupported_inputs_before_lookup(fake_pypi, tmp_path, kwargs):
+    path = tmp_path / "requirements.txt"
+    path.write_text("purewheel==3.1\n", encoding="utf-8")
+    with pytest.raises(SourceError, match="selection requires"):
+        wheelgap.check_lockfile(path, [WIN], **kwargs)
+    assert not fake_pypi
+
+
+def test_api_selection_ignores_wheelgap_config_and_accepts_empty_selection(fixtures, tmp_path):
+    (tmp_path / "uv.lock").write_bytes((fixtures / "uvselect" / "uv.lock").read_bytes())
+    (tmp_path / "pyproject.toml").write_text('[tool.wheelgap]\ngroups=["missing"]\n', encoding="utf-8")
+    names = {
+        r.name
+        for r in wheelgap.check_lockfile(
+            tmp_path, wheelgap.make_targets("3.13", "linux-x86_64"), offline=True, extras=[]
+        )
+    }
+    assert "devtool" in names and not {"docstool", "gpu", "unused"} & names
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        ({"groups": ["missing"]}, "unknown groups"),
+        ({"only_groups": ["docs"], "all_extras": True}, "cannot be combined"),
+        ({"groups": ["dev"], "no_dev": True}, "explicit dev"),
+    ],
+)
+def test_api_selection_rejects_invalid_lock_selectors(fixtures, fake_pypi, kwargs, message):
+    with pytest.raises(SourceError, match=message):
+        wheelgap.check_lockfile(fixtures / "uvselect", [WIN], **kwargs)
+    assert not fake_pypi
 
 
 def test_make_targets_takes_cli_style_names():
@@ -88,6 +223,8 @@ def test_check_package_offline_with_files():
             ]
         },
         "via": {},
+        "direct": {},
+        "issues_url": None,
     }
     json.dumps(result.to_dict(explain=True))  # JSON-friendly
 
@@ -421,6 +558,24 @@ def test_check_lockfile_offline_uses_locked_files(fake_pypi, fixtures):
     assert not fake_pypi
 
 
+def test_check_lockfile_refuses_targets_outside_the_lock_environments(fake_pypi, fixtures):
+    # tests/fixtures/uvenvironments is what uv 0.13.1 locks for environments = [Linux on x86_64]: it has no
+    # colorama (a Windows-only dependency) and none of markupsafe's Windows or macOS wheels.
+    linux = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
+    (result,) = wheelgap.check_lockfile(fixtures / "uvenvironments", linux)
+    assert (result.name, result.statuses) == ("markupsafe", {linux[0]: Status.WHEEL})
+    assert not fake_pypi
+    (result,) = wheelgap.check_lockfile(fixtures / "uvenvironments")  # no targets: the default ones it covers
+    assert {t.platform for t in result.statuses} == {"linux-x86_64"}
+    # The default Python is the running one; below the lock's requires-python (>=3.12) it is rechecked on PyPI.
+    fake_pypi.clear()
+    for platforms in ("win-amd64", ["linux-x86_64", "linux-aarch64"], None):  # None: the default platforms
+        targets = wheelgap.make_targets(python="3.13", platforms=platforms)
+        with pytest.raises(SourceError, match="uv.lock: this lock doesn't cover .*`uv sync` fails there"):
+            wheelgap.check_lockfile(fixtures / "uvenvironments", targets, online=platforms is None)
+    assert not fake_pypi
+
+
 def test_check_lockfile_offline_skips_other_python_recheck(fake_pypi, tmp_path):
     (tmp_path / "uv.lock").write_text(LOCK_312_ONLY, encoding="utf-8")
     targets = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
@@ -451,6 +606,44 @@ def test_check_lockfile_refuses_pyproject(fake_pypi, tmp_path):
     with pytest.raises(SourceError, match="lists direct dependencies only.*pass a lockfile"):
         wheelgap.check_lockfile(path)
     assert not fake_pypi
+
+
+def test_check_lockfile_refuses_a_script_without_deps(fake_pypi, tmp_path):
+    path = tmp_path / "example.py"
+    path.write_text('# /// script\n# dependencies = ["purewheel"]\n# ///\n', encoding="utf-8")
+    with pytest.raises(SourceError, match="a script's # /// script block lists direct dependencies only"):
+        wheelgap.check_lockfile(path)
+    assert not fake_pypi
+
+
+def test_check_lockfile_missing_script_says_so(fake_pypi, tmp_path):
+    # Like any other missing input, not "a script's block lists direct dependencies only".
+    with pytest.raises(FileNotFoundError):
+        wheelgap.check_lockfile(tmp_path / "missing.py")
+    assert not fake_pypi
+
+
+@pytest.mark.usefixtures("index")
+def test_check_lockfile_deps_script(tmp_path):
+    script = tmp_path / "example.py"
+    script.write_text('# /// script\n# dependencies = ["app==1.0"]\n# ///\n', encoding="utf-8")
+    rows = {r.name: r for r in wheelgap.check_lockfile(script, [WIN, LIN], deps=True)}
+    assert sorted(rows) == ["app", "crypt", "lib", "winonly"]
+    assert rows["crypt"].via == {WIN: ("app", "lib", "crypt")}
+
+
+def test_check_lockfile_deps_refuses_a_script_naming_an_index(index, tmp_path):  # noqa: F811  (the index fixture)
+    script = tmp_path / "example.py"
+    script.write_text(
+        '# /// script\n# dependencies = ["app==1.0"]\n# [[tool.uv.index]]\n# url = "https://example.invalid/simple"\n'
+        "# ///\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SourceError) as e:
+        wheelgap.check_lockfile(script, deps=True)
+    assert "the script configures an installer index or source; --deps uses only PyPI" in str(e.value)
+    assert "--deps uses only PyPI, so check its lock (uv lock --script) instead" in str(e.value)
+    assert index == []
 
 
 # abi3lib's only wheel is abi3 for Linux: fine on 3.13 there, not on free-threaded 3.14t, and none for Windows.
@@ -492,8 +685,12 @@ def test_check_lockfile_reasons_and_via(fake_pypi, tmp_path):
         "3.14t linux-x86_64": ["app", "abi3lib"],
         "3.14t win-amd64": ["app", "mid", "abi3lib"],
     }
+    assert data["direct"] == {
+        "3.13 win-amd64": ["mid"],
+        "3.14t win-amd64": ["mid"],
+    }
     assert data["rejected"]["3.14t linux-x86_64"] == [{"file": ABI3_WHEEL, "reason": abi3}]
-    assert "via" not in lib.to_dict() and "rejected" not in lib.to_dict()
+    assert "via" not in lib.to_dict() and "rejected" not in lib.to_dict() and "direct" not in lib.to_dict()
     json.dumps(data)
 
 
@@ -511,7 +708,11 @@ def test_explain_matches_the_command_line(capsys, fake_pypi, fixtures):
     assert "can't build packages from source" in results["nativeext"].reasons[targets[1]]
     for r in results.values():
         data = r.to_dict(explain=True)
-        assert (data["rejected"], data["via"]) == (packages[r.name]["rejected"], packages[r.name]["via"])
+        assert (data["rejected"], data["via"], data["direct"]) == (
+            packages[r.name]["rejected"],
+            packages[r.name]["via"],
+            packages[r.name]["direct"],
+        )
         for t, text in r.reasons.items():
             block = out.split(f"{r.name} {r.version} on {t.label(True)}: ", 1)[1].split("\n\n", 1)[0]
             lines = [line for line in block.split("\n")[1:] if not line.startswith(("  via: ", "  build needs: "))]
@@ -553,7 +754,12 @@ def test_yanked_wheel_is_named_not_missing(fake_pypi):
 def test_via_is_empty_without_a_graph(fake_pypi, tmp_path):
     (tmp_path / "requirements.txt").write_text("nowheels==0.9\n")
     (result,) = wheelgap.check_lockfile(tmp_path / "requirements.txt", wheelgap.make_targets("3.13", "linux-x86_64"))
-    assert result.via == {} and result.to_dict(explain=True)["via"] == {}
+    assert (
+        result.via == {}
+        and result.direct == {}
+        and result.to_dict(explain=True)["via"] == {}
+        and result.to_dict(explain=True)["direct"] == {}
+    )
     assert list(result.reasons.values()) == ["no wheels published for this version"]
     assert wheelgap.check_package("nowheels", "0.9", wheelgap.make_targets("3.13", "linux-x86_64")).via == {}
 
@@ -615,9 +821,11 @@ def test_check_packages_deps_checks_what_the_packages_install():
     assert sorted(rows) == ["app", "crypt", "lib", "winonly"]
     assert rows["crypt"].statuses == {WIN: Status.SOURCE, LIN: Status.WHEEL}
     assert rows["crypt"].via == {WIN: ("app", "lib", "crypt")}  # as --explain: the path to each gap
+    assert rows["crypt"].direct == {WIN: ("app",)}
     assert rows["crypt"].to_dict(explain=True)["via"] == {WIN.label(True): ["app", "lib", "crypt"]}
+    assert rows["crypt"].to_dict(explain=True)["direct"] == {WIN.label(True): ["app"]}
     assert rows["winonly"].statuses == {WIN: Status.WHEEL, LIN: Status.NOT_NEEDED}  # only Windows installs it
-    assert all(r.via == {} for r in wheelgap.check_packages([("app", "1.0")], [WIN, LIN]))
+    assert all(r.via == {} and r.direct == {} for r in wheelgap.check_packages([("app", "1.0")], [WIN, LIN]))
     assert [r.name for r in wheelgap.check_packages(["app"], [WIN])] == ["app"]
 
 
@@ -640,3 +848,318 @@ def test_check_packages_deps_raises_the_source_error_the_cli_reports():
 def test_check_packages_deps_refuses_a_url():
     with pytest.raises(ValueError, match="can't check a URL: foo @ https://example.org/foo-1.0.tar.gz"):
         wheelgap.check_packages(["foo @ https://example.org/foo-1.0.tar.gz"], deps=True)
+
+
+def test_check_lockfile_direct_matches_cli_json_explain(capsys, fake_pypi, tmp_path):
+    (tmp_path / "uv.lock").write_text(LOCK_ABI3, encoding="utf-8")
+    targets = wheelgap.make_targets(python="3.13,3.14t", platforms=["linux-x86_64", "win-amd64"])
+    api_results = {r.name: r for r in wheelgap.check_lockfile(tmp_path / "uv.lock", targets)}
+    main(
+        [
+            str(tmp_path / "uv.lock"),
+            "-p",
+            "3.13,3.14t",
+            "-t",
+            "linux-x86_64,win-amd64",
+            "--json",
+            "--explain",
+            "--offline",
+        ]
+    )
+    cli_packages = {p["name"]: p for p in json.loads(capsys.readouterr().out)["packages"]}
+    for name, result in api_results.items():
+        assert result.to_dict(explain=True)["direct"] == cli_packages[name]["direct"]
+
+
+def test_result_issues_url():
+    result = wheelgap.Result("x", "1.0", issues_url="https://github.com/example/x/issues")
+    assert result.issues_url == "https://github.com/example/x/issues"
+    assert "issues_url" not in result.to_dict()
+    assert result.to_dict(explain=True)["issues_url"] == "https://github.com/example/x/issues"
+
+    result_none = wheelgap.Result("x", "1.0")
+    assert result_none.issues_url is None
+    assert "issues_url" not in result_none.to_dict()
+    assert result_none.to_dict(explain=True)["issues_url"] is None
+
+
+def test_check_package_issues_url_from_pypi(fake_pypi):
+    targets = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
+    result = wheelgap.check_package("gapwithissues", "1.0", targets=targets)
+    assert result.issues_url == "https://github.com/example/gapwithissues/issues"
+    assert "issues_url" not in result.to_dict()
+    assert result.to_dict(explain=True)["issues_url"] == "https://github.com/example/gapwithissues/issues"
+
+
+def test_check_package_issues_url_fallback_homepage(fake_pypi):
+    targets = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
+    result = wheelgap.check_package("gapwithhome", "1.0", targets=targets)
+    assert result.issues_url == "https://github.com/example/gapwithhome/issues"
+    assert result.to_dict(explain=True)["issues_url"] == "https://github.com/example/gapwithhome/issues"
+
+
+def test_check_package_issues_url_none_for_other_index(fake_pypi, monkeypatch):
+    monkeypatch.setenv("WHEELGAP_INDEX_URL", "https://other.example.com/simple")
+    targets = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
+    result = wheelgap.check_package("gapwithissues", "1.0", targets=targets)
+    assert result.issues_url is None
+    assert result.to_dict(explain=True)["issues_url"] is None
+
+
+def test_check_package_issues_url_none_with_pip_index_url(fake_pypi, monkeypatch):
+    monkeypatch.setenv("PIP_INDEX_URL", "https://other.example.com/simple")
+    targets = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
+    result = wheelgap.check_package("gapwithissues", "1.0", targets=targets)
+    assert result.issues_url is None
+    assert result.to_dict(explain=True)["issues_url"] is None
+
+
+def test_check_lockfile_issues_url(fake_pypi, tmp_path):
+    (tmp_path / "uv.lock").write_text(LOCK_ABI3, encoding="utf-8")
+    targets = wheelgap.make_targets(python="3.13", platforms="linux-x86_64")
+    results = {r.name: r for r in wheelgap.check_lockfile(tmp_path, targets)}
+    assert results["abi3lib"].issues_url is None
+    assert results["abi3lib"].to_dict(explain=True)["issues_url"] is None
+
+
+@pytest.mark.usefixtures("index")
+def test_check_lockfile_deps_requirements(tmp_path):
+    req = tmp_path / "requirements.txt"
+    req.write_text("app==1.0\n", encoding="utf-8")
+    results = wheelgap.check_lockfile(req, [WIN, LIN], deps=True)
+    rows = {r.name: r for r in results}
+    assert sorted(rows) == ["app", "crypt", "lib", "winonly"]
+    assert rows["crypt"].statuses == {WIN: Status.SOURCE, LIN: Status.WHEEL}
+    assert rows["crypt"].via == {WIN: ("app", "lib", "crypt")}
+    assert rows["crypt"].direct == {WIN: ("app",)}
+
+
+@pytest.mark.usefixtures("index")
+def test_check_lockfile_deps_pyproject(tmp_path):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "myproj"\nversion = "0.1.0"\ndependencies = ["app==1.0"]\n',
+        encoding="utf-8",
+    )
+    results = wheelgap.check_lockfile(pyproject, [WIN, LIN], deps=True)
+    rows = {r.name: r for r in results}
+    assert sorted(rows) == ["app", "crypt", "lib", "winonly"]
+    assert rows["crypt"].statuses == {WIN: Status.SOURCE, LIN: Status.WHEEL}
+    assert rows["crypt"].via == {WIN: ("app", "lib", "crypt")}
+
+    # Also works on a project directory containing only pyproject.toml
+    dir_results = wheelgap.check_lockfile(tmp_path, [WIN, LIN], deps=True)
+    dir_rows = {r.name: r for r in dir_results}
+    assert sorted(dir_rows) == ["app", "crypt", "lib", "winonly"]
+
+
+def test_check_lockfile_deps_refuses_lockfile(tmp_path):
+    (tmp_path / "uv.lock").write_text(LOCK_ABI3, encoding="utf-8")
+    with pytest.raises(SourceError, match="--deps applies to package names.*a lockfile already lists what it installs"):
+        wheelgap.check_lockfile(tmp_path / "uv.lock", deps=True)
+
+
+def test_check_lockfile_deps_refuses_offline(tmp_path):
+    req = tmp_path / "requirements.txt"
+    req.write_text("app==1.0\n", encoding="utf-8")
+    with pytest.raises(SourceError) as e:
+        wheelgap.check_lockfile(req, offline=True, deps=True)
+    assert (
+        str(e.value) == "offline=True: deps=True would look packages up on PyPI; pass deps=False, or set offline=False"
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "text", "message"),
+    [
+        ("requirements.txt", "--index-url https://example.invalid/simple\napp==1.0\n", "--deps uses only PyPI"),
+        (
+            "pyproject.toml",
+            '[project]\nname = "w"\ndependencies = ["app"]\n[tool.uv]\nindex-url = "https://example.invalid/simple"\n',
+            "configures an installer index or source",
+        ),
+        ("requirements.txt", "-c constraints.txt\napp\n", "--deps can't follow this the way pip does"),
+    ],
+)
+def test_check_lockfile_deps_refuses_what_it_cant_resolve_on_pypi(index, tmp_path, filename, text, message):  # noqa: F811  (the index fixture)
+    # Another index may hold private packages of the same names, and a constraint pip would apply differently
+    # changes the tree: refuse rather than resolve something else, and send nothing to PyPI.
+    (tmp_path / "constraints.txt").write_text("app==1.0\napp==2.0\n", encoding="utf-8")
+    (tmp_path / filename).write_text(text, encoding="utf-8")
+    with pytest.raises(SourceError, match=re.escape(message)):
+        wheelgap.check_lockfile(tmp_path / filename, deps=True)
+    assert index == []
+
+
+def test_check_lockfile_deps_refuses_an_index_set_in_the_environment(index, tmp_path, monkeypatch):  # noqa: F811  (the index fixture)
+    (tmp_path / "requirements.txt").write_text("app==1.0\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_INDEX_URL", "https://example.invalid/simple")
+    with pytest.raises(SourceError, match="PIP_INDEX_URL may point pip or uv at another index"):
+        wheelgap.check_lockfile(tmp_path / "requirements.txt", deps=True)
+    assert index == []
+
+
+def test_check_lockfile_deps_checks_a_compiled_file_as_written(index, tmp_path):  # noqa: F811  (the index fixture)
+    (tmp_path / "requirements.txt").write_text(
+        "lib==2.0 \\\n    --hash=sha256:aa\n    # via app\ncrypt==1.0 \\\n    --hash=sha256:bb\n    # via lib\n",
+        encoding="utf-8",
+    )
+    results = wheelgap.check_lockfile(tmp_path / "requirements.txt", [WIN], deps=True)
+    assert sorted(r.name for r in results) == ["crypt", "lib"]  # nothing resolved: only what the file pins
+    assert all(r.via == {} for r in results)
+    assert all("/lib/" in url or "/crypt/" in url for url in index)
+
+
+def test_check_lockfile_deps_refuses_groups_only_pyproject(fake_pypi, tmp_path):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[dependency-groups]\ntest = ["app"]\n', encoding="utf-8")
+    with pytest.raises(SourceError, match=r"no \[project\] table"):
+        wheelgap.check_lockfile(pyproject, [WIN], deps=True)
+    assert not fake_pypi
+
+
+def test_check_lockfile_deps_prefers_a_lockfile_beside_pyproject(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "w"\ndependencies = ["app"]\n', encoding="utf-8")
+    (tmp_path / "uv.lock").write_text(LOCK_ABI3, encoding="utf-8")
+    with pytest.raises(SourceError, match="a lockfile already lists what it installs"):
+        wheelgap.check_lockfile(tmp_path, deps=True)
+
+
+@pytest.mark.usefixtures("index")
+def test_check_lockfile_deps_has_no_lock_to_recheck(tmp_path, monkeypatch):
+    # A pyproject.toml, or a tree resolved from PyPI, has no lock made for other Pythons: no second, uncached
+    # lookup of every package, as on the command line.
+    import wheelgap.api
+
+    rechecked = []
+    monkeypatch.setattr(wheelgap.api, "recheck_lock", lambda packages: rechecked.append(packages))
+    monkeypatch.setattr(wheelgap.api, "pythons_outside_lock", lambda source, targets: True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "w"\ndependencies = ["app==1.0"]\n', encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("app==1.0\n", encoding="utf-8")
+    wheelgap.check_lockfile(tmp_path / "pyproject.toml", [WIN, LIN], deps=True)
+    wheelgap.check_lockfile(tmp_path / "requirements.txt", [WIN, LIN], deps=True)
+    assert rechecked == []
+
+
+@pytest.mark.usefixtures("index")
+def test_check_lockfile_deps_uses_no_on_disk_cache(tmp_path, monkeypatch):
+    # The Python API never reads or writes wheelgap's cache (docs/how-it-works.md), deps=True included.
+    import wheelgap.api
+
+    made = []
+    real = wheelgap.api.Resolver
+
+    def spy(*args, **kwargs):
+        made.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(wheelgap.api, "Resolver", spy)
+    (tmp_path / "requirements.txt").write_text("app==1.0\n", encoding="utf-8")
+    wheelgap.check_lockfile(tmp_path / "requirements.txt", [WIN], deps=True)
+    assert made == [{}]
+
+
+@pytest.mark.parametrize(
+    ("text", "names"),
+    [
+        ("-e .\napp==1.0\n", ". (editable)"),
+        ("https://example.org/foo-1.0.tar.gz\napp==1.0\n", "https://example.org/… (url)"),
+        ("./vendor/pkg\napp==1.0\n", "./vendor/pkg (path)"),
+        # Refused even where no target matches its marker, as the command line lists it as skipped.
+        ('foo @ https://example.org/foo-1.0.tar.gz ; sys_platform == "linux"\napp==1.0\n', "foo (url)"),
+        (
+            "-e .\nhttps://example.org/foo-1.0.tar.gz\napp==1.0\n",
+            ". (editable), https://example.org/… (url)",
+        ),
+    ],
+)
+def test_check_lockfile_deps_refuses_non_index_requirements(index, tmp_path, text, names):  # noqa: F811  (the index fixture)
+    (tmp_path / "requirements.txt").write_text(text, encoding="utf-8")
+    message = (
+        f"deps=True can't check what non-index packages install: {names}; "
+        "pass allow_skipped=True to check the rest, or check a lockfile"
+    )
+    with pytest.raises(SourceError, match=re.escape(message) + "$"):
+        wheelgap.check_lockfile(tmp_path / "requirements.txt", [WIN], deps=True)
+    assert index == []  # refused before any lookup
+
+
+def test_check_lockfile_deps_refuses_non_index_requirements_in_pyproject(index, tmp_path):  # noqa: F811  (the index fixture)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "w"\ndependencies = ["foo @ https://example.org/foo-1.0.tar.gz", "app==1.0"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(SourceError, match=re.escape("non-index packages install: foo (url); pass allow_skipped")):
+        wheelgap.check_lockfile(tmp_path / "pyproject.toml", [WIN], deps=True)
+    assert index == []
+    results = wheelgap.check_lockfile(tmp_path / "pyproject.toml", [WIN, LIN], deps=True, allow_skipped=True)
+    assert sorted(r.name for r in results) == ["app", "crypt", "lib", "winonly"]
+
+
+def test_check_lockfile_deps_checks_a_compiled_file_with_a_url_as_written(index, tmp_path):  # noqa: F811  (the index fixture)
+    # Compiled with hashes, the file already pins what the URL requirement installs: nothing is left unchecked.
+    (tmp_path / "requirements.txt").write_text(
+        "lib==2.0 \\\n    --hash=sha256:aa\n    # via app\nfoo @ https://example.org/foo-1.0.tar.gz \\\n"
+        "    --hash=sha256:cc\n    # via app\ncrypt==1.0 \\\n    --hash=sha256:bb\n    # via lib\n",
+        encoding="utf-8",
+    )
+    results = wheelgap.check_lockfile(tmp_path / "requirements.txt", [WIN], deps=True)
+    assert sorted(r.name for r in results) == ["crypt", "lib"]
+
+
+@pytest.mark.usefixtures("index")
+def test_check_lockfile_deps_allow_skipped_resolves_index_packages(tmp_path):
+    # With allow_skipped=True, non-index requirements are ignored and index packages are resolved
+    req_editable = tmp_path / "req_editable.txt"
+    req_editable.write_text("-e .\napp==1.0\n", encoding="utf-8")
+    res_editable = wheelgap.check_lockfile(req_editable, [WIN, LIN], deps=True, allow_skipped=True)
+    rows_editable = {r.name: r for r in res_editable}
+    assert sorted(rows_editable) == ["app", "crypt", "lib", "winonly"]
+    assert rows_editable["crypt"].statuses == {WIN: Status.SOURCE, LIN: Status.WHEEL}
+
+    req_url = tmp_path / "req_url.txt"
+    req_url.write_text("https://example.org/foo-1.0.tar.gz\napp==1.0\n", encoding="utf-8")
+    res_url = wheelgap.check_lockfile(req_url, [WIN, LIN], deps=True, allow_skipped=True)
+    rows_url = {r.name: r for r in res_url}
+    assert sorted(rows_url) == ["app", "crypt", "lib", "winonly"]
+    assert rows_url["crypt"].statuses == {WIN: Status.SOURCE, LIN: Status.WHEEL}
+
+    # allow_skipped=True on inputs with no skipped packages works normally
+    req_clean = tmp_path / "req_clean.txt"
+    req_clean.write_text("app==1.0\n", encoding="utf-8")
+    res_clean = wheelgap.check_lockfile(req_clean, [WIN, LIN], deps=True, allow_skipped=True)
+    assert sorted(r.name for r in res_clean) == ["app", "crypt", "lib", "winonly"]
+
+
+def test_check_lockfile_names_a_pyproject_beside_the_lock_that_isnt_utf8(tmp_path, fake_pypi):
+    # The command line reads [tool.wheelgap] from the first input's folder first, so it reaches this message only for
+    # a later input; the API reads no [tool.wheelgap], so it always does.
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\n[manifest]\nrequirements = [{ name = "fastlib" }]\n'
+        '[[package]]\nname = "fastlib"\nversion = "2.0.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://files.example/fastlib-2.0.0-cp313-cp313-manylinux_2_17_x86_64.whl" }]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_bytes("[tool.uv]\n# café\n".encode("latin-1"))
+    with pytest.raises(SourceError, match=r"pyproject\.toml: isn't UTF-8, so its uv settings can't be read"):
+        wheelgap.check_lockfile(tmp_path / "uv.lock", wheelgap.make_targets("3.13", "linux-x86_64"), offline=True)
+    assert not fake_pypi
+
+
+def test_check_lockfile_names_a_pyproject_beside_the_lock_that_isnt_utf8_when_selecting_groups(fixtures, tmp_path):
+    # With a uv.toml beside the lock, the build restrictions come from it, so the default-groups read is the first
+    # to open this pyproject.toml.
+    (tmp_path / "uv.lock").write_bytes((fixtures / "uvselect" / "uv.lock").read_bytes())
+    (tmp_path / "uv.toml").write_text("", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_bytes("[tool.uv]\n# caf\xe9\n".encode("latin-1"))
+    with pytest.raises(SourceError, match=r"pyproject\.toml: isn't UTF-8, so its \[tool\.uv\] default-groups"):
+        wheelgap.check_lockfile(tmp_path, wheelgap.make_targets("3.13", "linux-x86_64"), offline=True, groups=["docs"])
+
+
+def test_check_packages_keeps_the_version_and_tracker_when_pythons_resolve_apart(fake_pypi):
+    # cappedlinks 2.0 is capped below 3.15, so 3.15 takes 1.0: the result still names a version and the tracker (#1080).
+    (result,) = wheelgap.check_packages(["cappedlinks"], wheelgap.make_targets("3.14,3.15", "linux-x86_64"))
+    assert result.version == "2.0"
+    assert result.issues_url == "https://github.com/example/cappedlinks/issues"
+    assert set(result.statuses.values()) == {wheelgap.Status.WHEEL}

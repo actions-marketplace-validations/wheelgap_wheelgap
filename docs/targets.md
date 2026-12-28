@@ -16,8 +16,8 @@ machine-readable list.
 | --- | --- | --- |
 | `linux-x86_64` | `linux`, `linux-amd64`, `linux/amd64` | `manylinux_2_*_x86_64` up to `--glibc` (default 2.36), legacy `manylinux2014`/`2010`/`1` |
 | `linux-aarch64` | `linux-arm64`, `linux/arm64`, `linux/arm64/v8` | `manylinux_2_*_aarch64` from 2.17 up to `--glibc`, legacy `manylinux2014` |
-| `musl-x86_64` | `alpine`, `musl` | `musllinux_1_*_x86_64` up to `--musl` (default 1.2) |
-| `musl-aarch64` | `alpine-arm64` | `musllinux_1_*_aarch64` |
+| `musl-x86_64` | `alpine`, `musl` | `musllinux_1_*_x86_64` up to `--musl` (default 1.2), plain `linux_x86_64` |
+| `musl-aarch64` | `alpine-arm64` | `musllinux_1_*_aarch64`, plain `linux_aarch64` |
 | `macos-arm64` | `macos`, `mac` | `macosx_*_arm64` and `universal2` up to `--macos` (default 14.0) |
 | `macos-x86_64` | `macos-intel` | `macosx_*_x86_64` and `universal2` |
 | `win-amd64` | `windows`, `win` | `win_amd64` |
@@ -26,7 +26,7 @@ machine-readable list.
 | `linux-ppc64le`, `linux-s390x`, `linux-riscv64` | `linux/ppc64le`, `linux/s390x`, `linux/riscv64` | `manylinux_2_*` from 2.17 for that arch (`riscv64` has no legacy `manylinux2014` tag) |
 | `linux-i686` | `linux-x86`, `linux-386`, `linux/386` | `manylinux_2_*_i686` up to `--glibc`, legacy `manylinux2014`/`2010`/`1` (32-bit x86) |
 | `win32` | `windows-x86`, `win-x86` | `win32` (32-bit Python on Windows) |
-| `musl-armv7l`, `musl-ppc64le`, `musl-s390x`, `musl-riscv64`, `musl-i686` | `alpine-armv7`, `alpine-x86` | `musllinux_1_*` for that arch (pip would also take a plain `linux_armv7l` wheel on Alpine, but it's a glibc build, so wheelgap doesn't count it) |
+| `musl-armv7l`, `musl-ppc64le`, `musl-s390x`, `musl-riscv64`, `musl-i686` | `alpine-armv7`, `alpine-x86` | `musllinux_1_*` for that arch, and plain `linux_<arch>` |
 | `pyodide` | `wasm`, `wasm32`, `emscripten` | Pyodide's ABI for that Python: `emscripten_3_1_32` (3.11), `pyodide_2024_0` / `pyemscripten_2024_0` (3.12), `pyodide_2025_0` / `pyemscripten_2025_0` (3.13), `pyemscripten_2026_0` (3.14) |
 | `ios-arm64` | `ios`, `iphoneos` | `ios_*_arm64_iphoneos` up to `--ios` (default 13.0) |
 | `ios-simulator-arm64`, `ios-simulator-x86_64` | `ios-simulator` | `ios_*_arm64_iphonesimulator` / `ios_*_x86_64_iphonesimulator` |
@@ -34,8 +34,11 @@ machine-readable list.
 
 `--list-targets` shows a few more aliases than this table, such as `manylinux-x86_64` and `musllinux-aarch64`.
 
-Every glibc (`linux-*`) target also accepts a plain `linux_<arch>` wheel, as pip does. PyPI only allows those for
-32-bit ARM, so in practice they matter for `linux-armv7l` (a wheel from another index can have one too).
+Every Linux target, glibc (`linux-*`) and musl (`musl-*`) alike, also accepts a plain `linux_<arch>`
+wheel, as pip and uv do. PyPI only allows those for 32-bit ARM, so in practice they matter for `linux-armv7l` and for
+wheels from other indexes, such as PyTorch's `torch-1.10.2+cpu-cp39-cp39-linux_x86_64.whl`. Such a wheel is usually
+built against glibc: pip and uv install it on Alpine all the same, and whether it then runs there is another question
+wheelgap doesn't answer.
 
 Docker platform names also work with `-t`, for example `-t linux/amd64,linux/arm64` (also `linux/arm64/v8`,
 `linux/arm/v7`, `linux/ppc64le`, `linux/s390x`, `linux/riscv64` and `linux/386`, also spelled `linux/i386`).
@@ -95,6 +98,11 @@ remains a list of platforms.
 `-p` takes versions such as `3.13`, repeated or comma-separated. A trailing `t` means a free-threaded build
 (`3.14t`), which correctly rejects `abi3` wheels. A `t` on a version before 3.13 (`3.12t`) is an input
 error (exit 2), because free-threading starts at Python 3.13.
+
+Use `-p 3.9.1` (or `3.14.2t`) for an exact final patch version. The wheel ABI and target labels still use the
+minor version; JSON adds `python_patch` when a patch is pinned. A run cannot select different patches, or mix
+a minor-only version and a patch, for the same minor and ABI, because their target labels would collide.
+Without a patch pin the existing minor-version approximation applies.
 
 Without `-p`, the Python comes from `--dockerfile`, then `python` in `[tool.wheelgap]`, then a `.python-version` file
 next to the lockfile (or `pyproject.toml`), and otherwise the Python wheelgap is running on.
@@ -164,12 +172,20 @@ the built-in defaults, and so does one matching none of the targets above (with 
 error. Only `required-environments` is used here: `environments`, extra Linux architectures, mobile and Pyodide
 targets are not inferred.
 
+`[tool.uv] environments` doesn't pick targets, but it limits them: a `uv.lock` made with it covers
+those environments only, so the built-in defaults are narrowed to the ones it covers and a target you ask for outside
+them is an error. See [uv.lock](inputs.md#uvlock). A `pdm.lock` made with `pdm lock --platform` or `--python` is limited
+the same way by its `[[metadata.targets]]`; see [pdm.lock](inputs.md#pdmlock).
+
 ### From a Dockerfile
 
 `--dockerfile PATH` takes the Python, the platform and the glibc or musl version from the image of the Dockerfile's
 final stage, such as `python:3.13-alpine` or `ghcr.io/astral-sh/uv:0.13.7-python3.13-trixie-slim`, following named
-stages like `FROM base AS runtime` back to the image they start from. `-p`, `-t`, `--glibc` and `--musl` on the
-command line still win, and the image wins over `[tool.wheelgap]`.
+stages like `FROM base AS runtime` back to the image they start from. For a build that stops at an earlier stage
+(`docker build --target runtime`), pass [`--dockerfile-target runtime`](cli.md#dockerfile-target). `-p`, `-t`, `--glibc` and `--musl` on the
+command line still win, and the image wins over `[tool.wheelgap]`. `-p` and `-t` together are also
+enough for an image wheelgap can't read (`FROM ubuntu:24.04`, `nvidia/cuda`, a build argument with no value): the
+run checks the targets given, with a note on [what that leaves unknown](cli.md#dockerfile).
 
 A python X.Y tag without a Debian release (`python:3.13-slim`) is read as the release Docker Hub currently builds it
 on (trixie, glibc 2.41, for 3.9 and later); patch tags like `3.12.7-slim` keep the `--glibc` default. A pre-release
@@ -178,8 +194,12 @@ built on (bullseye for 3.10 and 3.11, bookworm for 3.12 and 3.13, trixie for 3.1
 (`3.16-rc-slim`) keeps the `--glibc` default, and one older than 3.10 is an error. Pin `-bookworm` or `-trixie` for an
 answer that doesn't move. A Dockerfile wheelgap can't read the way Docker does is an error, not a guess.
 
+A tag that names a final patch release (`python:3.9.1-slim`, `python:3.12.7`) is checked at that exact patch
+unless `-p` overrides it. Pre-release tags retain the minor-version approximation: see
+[which patch release is checked](how-it-works.md#patch-release).
+
 A global `ARG` used in the final stage's `FROM` (`ARG PYTHON_VERSION=3.12` then `FROM python:${PYTHON_VERSION}-slim`)
-is read from its default, with a note. **After 0.11.0**, when the build picks the value
+is read from its default, with a note. When the build picks the value
 (`docker build --build-arg PYTHON_VERSION=3.13 .`), pass the same [`--build-arg`](cli.md#build-arg): it replaces the
 default, and gives a value to an ARG with none, so the platform needn't be spelled out again with `-t`. The note says
 which values came from `--build-arg` and which were defaults.
@@ -246,6 +266,24 @@ The snippet combines every job in every workflow, including lint, release and bo
       listed under "Couldn't read".
     - Input names are case-insensitive, as Actions reads them (`Architecture: x86`). Step keys such as `uses` and `with`
       aren't.
+- **GitLab CI** (`.gitlab-ci.yml` at the project root):
+    - Each job's literal `image:` (a string, or a mapping with only `name:`), or else `default: image:` or the
+      top-level `image:`. The image is read as a Dockerfile's `FROM` is, for the CPU of the job's runner: a known
+      [GitLab.com hosted runner](https://docs.gitlab.com/ci/runners/hosted_runners/) tag in the job's `tags:` (or
+      `default: tags:`), so `python:3.13-alpine` with `tags: [saas-linux-small-arm64]` suggests `musl-aarch64` and
+      Python 3.13.
+    - A job without tags is read as running on GitLab.com's default runner, `saas-linux-small-amd64`, and its source
+      line says so. On a self-managed GitLab instance an untagged job can run on any runner, so check those.
+    - The Linux small/medium/large amd64 and arm64 tags, xlarge and 2xlarge amd64, `saas-windows-medium-amd64`,
+      `saas-macos-medium-m1` and `saas-macos-large-m2pro` are recognized. A recognized tag with no image names only
+      a target, not a Python.
+    - On the macOS runners `image:` names the macOS VM rather than a container: `macos-15-xcode-16` suggests
+      `macos-arm64` and `macos = "15.0"`. Any other image there (including one from `default:`) is refused, and so is
+      any `image:` on the Windows runner, which doesn't use one.
+    - A job with an unknown or self-hosted tag, more than one tag, an image with a variable, an image mapping with
+      other keys, `extends:`, `inherit:`, `trigger:` or `parallel: matrix:` is listed under "Couldn't read"; the
+      other jobs are still read. `include:`, YAML anchors and aliases, `!reference` and multi-document files make
+      the whole file unreadable.
 - **Runner labels.** [GitHub-hosted runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
   labels map to targets as follows. Other Ubuntu versions (`ubuntu-22.04`, `ubuntu-22.04-arm`) and Windows images
   (`windows-2022`, `windows-2025-vs2026`) map the same way.
@@ -287,16 +325,20 @@ with the first line that isn't. The subset is:
     - a one-line flow list or mapping of such scalars, with a space after each `:`;
     - a block scalar header (`|`, `>-`...);
     - a flow list over several lines, as Prettier writes it, with `[` ending its line (or alone on the next), one item
-      per line, and `]` on its own line.
+      per line, and `]` on its own line;
+    - a flat flow mapping over several lines, with `{` ending the opening line, one `key: scalar` per line,
+      commas between entries, and `}` on its own line. Such a mapping can also be an item of a multi-line flow list,
+      closed by `}` or `},`.
 - **Anchors.** An anchor on a block (`with: &w`) is accepted and read as usual.
-- **Accepted but never read.** Aliases (`*w`), double-quoted values with escapes, and plain values continued on
-  more-indented lines (long `if:` and `run:` lines) are accepted where they aren't needed, and refused where wheelgap
-  would read them.
+- **Accepted but never read.** Aliases (`*w`), double-quoted values with escapes (outside flow collections), single-
+  or double-quoted values continued on more-indented lines, and plain values continued on more-indented lines (long
+  `if:` and `run:` lines) are accepted where they aren't needed, and refused where wheelgap would read them.
 
-Everything else isn't read: multi-line quoted values, anchors or tags inside a value, an alias with no anchor before it,
-a key or anchor used twice, lines indented under a value (including `key: {...}`), `? ` keys, `<<` merge keys, a second
-document, flow collections in other layouts, and line breaks other than `\n` and `\r\n`. Non-ASCII spaces such as NBSP
-are ordinary characters, as they are to YAML.
+Everything else isn't read: control characters (except tabs) in quoted scalars, invalid backslash escapes in
+double-quoted ones, `''` in single-quoted ones, escapes inside flow collections, anchors or tags inside a value, an
+alias with no anchor before it, a key or anchor used twice, lines indented under a value (including `key: {...}`), `? `
+keys, `<<` merge keys, a second document, flow collections in other layouts, and line breaks other than `\n` and
+`\r\n`. Non-ASCII spaces such as NBSP are ordinary characters, as they are to YAML.
 
 In a file that is read, anything wheelgap can't be sure of is still listed under "Couldn't read" with its file and line,
 and never guessed:

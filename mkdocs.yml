@@ -15,6 +15,8 @@ exclude_docs: |
 
 hooks:
   - docs/hooks/schema_reference.py
+  # extra_css and extra_javascript as name?v=<hash>, so a deploy never pairs new pages with an old cached stylesheet.
+  - docs/hooks/asset_versions.py
 
 # --strict turns these warnings into errors, so a broken link or #anchor fails the build.
 validation:
@@ -25,29 +27,55 @@ validation:
 
 theme:
   name: material
+  # overrides/partials/header.html and copyright.html: the header and footer every wheelgap site shares
+  # (wheelgap.github.io, the tracker, the gap wheels), styled by the two stylesheets under extra_css.
+  custom_dir: overrides
   logo: logo/wheelgap-mark.svg
-  favicon: logo/wheelgap-mark.svg
+  # The tracker's favicon, the same on every wheelgap site (it switches to a light wheel in dark mode).
+  favicon: logo/favicon.svg
+  # The system font stack every wheelgap site uses (docs/stylesheets/material.css), not Roboto from Google Fonts.
+  font: false
+  icon:
+    # Material's menu button (the docs' pages, at the left of the header below its widest layout) as a list, so it
+    # isn't taken for the wheelgap menu button at the right, which has the three lines.
+    menu: material/format-list-bulleted
   features:
     - content.code.copy
     - navigation.sections
     - navigation.top
     - search.highlight
     - toc.follow
+    # The page's headings go in the left navigation under its link: no other wheelgap page has a second sidebar.
+    - toc.integrate
+  # Light or dark as the system says, until the toggle picks one. "custom": the wheelgap navy and yellow, set in
+  # docs/stylesheets/material.css from brand.css's tokens.
   palette:
+    - media: "(prefers-color-scheme)"
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: deep orange
-      accent: deep orange
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: deep orange
-      accent: deep orange
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
-        name: Switch to light mode
+        name: Switch to system preference
+
+extra_css:
+  # A copy of wheelgap/tracker's site/brand.css: the colours, fonts, header and footer every wheelgap site shares.
+  - stylesheets/brand.css
+  # Material's colours, fonts, header and footer set to brand.css's.
+  - stylesheets/material.css
 
 markdown_extensions:
   - admonition
@@ -64,18 +92,53 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Guides:
+      - Failed building wheel on Alpine or ARM: failed-building-wheel.md
+      - Slow Docker builds: slow-docker-builds.md
+      - pg_config executable not found: errors/pg-config-executable-not-found.md
       - Inputs: inputs.md
       - Targets: targets.md
       - Windows on ARM: windows-arm.md
       - Free-threaded Python: free-threading.md
+      - Rust extensions: rust-extensions.md
+      - Python 3.15 readiness: python-3-15-ready.md
       - Configuration: configuration.md
       - Output: output.md
       - CI: ci.md
+      - Dependency bots: bots.md
       - Comparing two lockfiles: diff.md
       - Recipes: recipes.md
+      - Where wheelgap differs from pip and uv: differences.md
+  # Two entries in the sidebar: the overview, and the projects as a nested section that starts collapsed, so the
+  # guides aren't buried under them. (No navigation.indexes: Material doesn't support it with toc.integrate.)
   - Case studies:
       - Overview: case-studies/index.md
-      - mitmproxy: case-studies/mitmproxy.md
+      - The projects:
+          - mitmproxy: case-studies/mitmproxy.md
+          - FastAPI: case-studies/fastapi.md
+          - Buzz: case-studies/buzz.md
+          - Aider: case-studies/aider.md
+          - pydantic: case-studies/pydantic.md
+          - HERD: case-studies/herd.md
+          - Textual: case-studies/textual.md
+          - Poetry: case-studies/poetry.md
+          - Fava: case-studies/fava.md
+          - Typer: case-studies/typer.md
+          - PDM: case-studies/pdm.md
+          - Streamlit: case-studies/streamlit.md
+          - Litestar: case-studies/litestar.md
+          - FastMCP: case-studies/fastmcp.md
+          - Pydantic AI: case-studies/pydantic-ai.md
+          - LangGraph: case-studies/langgraph.md
+          - LangChain Core: case-studies/langchain.md
+          - MCP Python SDK: case-studies/mcp-python-sdk.md
+          - Prefect: case-studies/prefect.md
+          - urllib3: case-studies/urllib3.md
+          - dlt: case-studies/dlt.md
+          - Home Assistant Core: case-studies/home-assistant.md
+          - OnlineJudge: case-studies/onlinejudge.md
+          - OpenAI Python SDK: case-studies/openai-python.md
+  - Reports:
+      - Python 3.15 readiness (Nov 2026): reports/python-3-15.md
   - Integrations:
       - Python API: python-api.md
       - MCP server: mcp.md
@@ -83,5 +146,6 @@ nav:
   - Reference:
       - Command line: cli.md
       - How it works: how-it-works.md
+      - Why not a short script?: why-not-a-script.md
       - FAQ: faq.md
   - Changelog: https://github.com/wheelgap/wheelgap/blob/main/CHANGELOG.md

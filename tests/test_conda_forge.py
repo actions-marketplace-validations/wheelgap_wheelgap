@@ -373,7 +373,8 @@ PIPFILE_PYPI = pipfile([PYPI_SOURCE])
 PIPFILE_CORP = pipfile([CORP_SOURCE, PYPI_SOURCE])
 PYPROJECT = "[project]\nname = 'app'\nversion = '0'\ndependencies = ['nowheels==0.9']\n"
 PDM_LOCK = (
-    '[metadata]\ngroups = ["default"]\nstrategy = ["inherit_metadata"]\n\n[[package]]\nname = "nowheels"\n'
+    '[metadata]\ngroups = ["default"]\nstrategy = ["cross_platform", "inherit_metadata"]\n\n'
+    '[[package]]\nname = "nowheels"\n'
     'version = "0.9"\nrequires_python = ">=3.9"\nfiles = [{file = "nowheels-0.9.tar.gz", hash = "sha256:00"}]\n'
 )
 POETRY_LOCK = (
@@ -425,8 +426,7 @@ POETRY_LOCK = (
         ({"requirements.txt": "nowheels==0.9\n", "uv.toml": "not toml ["}, False),  # can't be read: maybe an index
         ({"requirements.txt": "nowheels==0.9\n", "uv.toml": "native-tls = true\n"}, True),
         ({"pyproject.toml": PYPROJECT}, True),
-        ({"pyproject.toml": PYPROJECT + "\n[tool.uv]\nindex-url = 'https://pypi.corp.example/simple'\n"}, False),
-        ({"pyproject.toml": PYPROJECT + "\n[tool.uv.sources]\nnowheels = { index = 'corp' }\n"}, False),
+        ({"pyproject.toml": PYPROJECT + "\n[tool.uv.sources]\nother = { index = 'corp' }\n"}, False),
         ({"pyproject.toml": PYPROJECT + "\n[tool.uv.pip]\nindex-url = 'https://pypi.corp.example/simple'\n"}, False),
         (
             {
@@ -440,8 +440,19 @@ POETRY_LOCK = (
             False,
         ),
         ({"pyproject.toml": PYPROJECT + "\n[tool.uv]\npackage = false\n"}, True),
-        ({"pyproject.toml": PYPROJECT, "uv.toml": "[[index]]\nurl = 'https://x.example/simple'\n"}, False),
-        ({"pyproject.toml": PYPROJECT + "\n[[tool.uv.index]]\nurl = 'https://pypi.corp.example/simple'\n"}, False),
+        # An explicit index serves only the sources that name it, so nowheels is still looked up on PyPI; one that
+        # isn't explicit, or index-url, keeps it off PyPI altogether (tests/test_uv_settings.py).
+        (
+            {"pyproject.toml": PYPROJECT, "uv.toml": "[[index]]\nurl = 'https://x.example/simple'\nexplicit = true\n"},
+            False,
+        ),
+        (
+            {
+                "pyproject.toml": PYPROJECT
+                + "\n[[tool.uv.index]]\nurl = 'https://pypi.corp.example/simple'\nexplicit = true\n"
+            },
+            False,
+        ),
         ({"Pipfile.lock": pipfile([PYPI_SOURCE], "pypi")}, True),
         ({"Pipfile.lock": pipfile([PYPI_SOURCE])}, True),  # the only source is PyPI
         ({"Pipfile.lock": pipfile([CORP_SOURCE, PYPI_SOURCE])}, False),  # no index: maybe the default, corp
@@ -478,6 +489,7 @@ def test_an_index_in_the_environment_keeps_found_names_private(capsys, fake_pypi
 def test_index_env_is_the_agreed_list():
     assert origin.INDEX_ENV == (
         "PIP_INDEX_URL",
+        "PIP_PYPI_URL",
         "PIP_EXTRA_INDEX_URL",
         "PIP_FIND_LINKS",
         "PIP_NO_INDEX",

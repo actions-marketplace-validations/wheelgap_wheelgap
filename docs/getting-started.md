@@ -1,11 +1,25 @@
 # Getting started
 
+## Set it up in one command
+
+**After 0.19.0.** In your repository's root, run:
+
+```bash
+uvx wheelgap@latest init
+```
+
+It finds your lockfile (or requirements file), reads the Pythons and platforms your CI and Dockerfiles already
+name, and shows what it will write before it asks: a `[tool.wheelgap]` table at the end of `pyproject.toml` and a
+GitHub Actions workflow that fails a pull request that adds a wheel gap. It never changes a file or table that's
+already there, and it asks for `-t` rather than guess a platform. `--dry-run` only prints the plan.
+[`wheelgap init`](cli.md#init) has the details; the rest of this page is about running wheelgap by hand.
+
 ## Install and run
 
 With [uv](https://docs.astral.sh/uv/), nothing needs installing:
 
 ```bash
-uvx wheelgap
+uvx wheelgap@latest
 ```
 
 Or with pipx:
@@ -19,11 +33,27 @@ Or install it: `pip install wheelgap`. wheelgap needs Python 3.11 or later, and 
 
 Run it in a project directory. It finds `uv.lock`, `pylock.toml`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`,
 `requirements.txt`, `requirements.lock` or `pixi.lock` on its own, and reads the first of those it
-finds. You can also pass a file,
-a directory, or package names. [Inputs](inputs.md) has the details.
+finds. Without one of them it checks the direct dependencies in `pyproject.toml`, or the one
+requirements file it finds under another name or in a subfolder, and a note says which file that was; when there are
+several to choose from it lists them as commands instead of picking one. You can also pass a file,
+a directory, or package names. [Inputs](inputs.md#which-file-is-read) has the details.
 
-`uvx wheelgap` can reuse an older copy that uv installed or cached. Run `uvx wheelgap@latest` for the newest release,
-or pin one (`uvx wheelgap@0.11.0`) when the result must not change between runs.
+`@latest` makes uv fetch the newest release: plain `uvx wheelgap` can reuse an older copy that uv installed or
+cached. Pin one (`uvx wheelgap@0.19.0`) when the result must not change between runs.
+
+### With Poetry
+
+If you use Poetry 2, the plugin adds a `poetry wheelgap` command that checks your `poetry.lock`:
+
+```bash
+poetry self add poetry-plugin-wheelgap
+poetry wheelgap -p 3.15 -t linux-x86_64,win-arm64
+```
+
+It takes wheelgap's arguments, reads `[tool.wheelgap]` from `pyproject.toml`, and exits with wheelgap's exit code,
+so `poetry wheelgap --fail-on missing` works as a CI step. Poetry keeps a few options for itself (`-q`, `--no-cache`,
+...): put those after `--`. The [plugin's README](https://github.com/wheelgap/wheelgap/tree/main/integrations/poetry)
+has the details.
 
 ## Pick your Python and platforms
 

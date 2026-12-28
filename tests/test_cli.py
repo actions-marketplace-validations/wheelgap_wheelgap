@@ -1,11 +1,14 @@
 import json
 import platform
+import re
+import shutil
 import sys
 import sysconfig
 from pathlib import Path
 
 import packaging
 import pytest
+from test_deps import index  # noqa: F401  (the fake PyPI --deps resolves against)
 
 import wheelgap
 from wheelgap import cli
@@ -375,6 +378,517 @@ def test_quiet_still_reports_bad_input(capsys, fixtures):
     assert code == 2 and not out and "no lockfile found" in err
 
 
+def test_requirements_line_pip_cant_split_exits_2(capsys, tmp_path, fake_pypi):
+    req = tmp_path / "requirements.txt"
+    req.write_text("fastlib==2.0.0\n-r 'unclosed\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req))
+    assert code == 2 and not out and not fake_pypi
+    assert "requirements.txt" in err and "-r 'unclosed" in err
+
+
+def test_requirements_missing_include_exits_2_with_the_line(capsys, fake_pypi, tmp_path):
+    req = tmp_path / "requirements.txt"
+    req.write_text("purewheel==3.1\n-r _base.txt\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert (code, out, err) == (2, "", "wheelgap: error: requirements.txt:2: -r _base.txt: file not found\n")
+    assert fake_pypi == []
+    code, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 2
+    assert json.loads(out)["error"]["message"] == "requirements.txt:2: -r _base.txt: file not found"
+
+
+def test_requirement_line_no_binary_is_honoured_as_pip_does(capsys, fake_pypi, tmp_path):
+    # pip 26.3 takes no wheel for either here: --no-binary after a requirement counts for the whole install.
+    # (The fake purewheel has no sdist, so with its wheel ruled out nothing is left.)
+    req = tmp_path / "requirements.txt"
+    req.write_text("purewheel==3.1\nfastlib==2.0.0 --no-binary purewheel,fastlib\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    results = {p["name"]: p["results"]["linux-x86_64"] for p in json.loads(out)["packages"]}
+    assert results == {"fastlib": "source", "purewheel": "missing"} and code == 1
+    req.write_text("purewheel==3.1\nfastlib==2.0.0\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    results = {p["name"]: p["results"]["linux-x86_64"] for p in json.loads(out)["packages"]}
+    assert results == {"fastlib": "wheel", "purewheel": "wheel"} and code == 0
+
+
+def test_requirements_name_required_twice_is_checked_once(capsys, fake_pypi, tmp_path):
+    # pip installs the one release both requirements allow (pip 26.3: only numpy 1.26.4 for numpy==1.26.4 in a -r
+    # file and numpy>=1.20), not the pin and the newest release side by side.
+    (tmp_path / "base.txt").write_text("ranged==1.9\n", encoding="utf-8")
+    req = tmp_path / "requirements.txt"
+    req.write_text("-r base.txt\nranged>=1.5\n", encoding="utf-8")
+    code, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert [(p["name"], p["version"], p["results"]["linux-x86_64"]) for p in json.loads(out)["packages"]] == [
+        ("ranged", "1.9", "source")
+    ]
+    assert code == 1
+
+
+def _cells(out):
+    """{(name, version): {target: result}} from --json, the rows no target needs left out."""
+    return {
+        (p["name"], p["version"]): {t: r for t, r in p["results"].items() if r != "n/a"}
+        for p in json.loads(out)["packages"]
+        if any(r != "n/a" for r in p["results"].values())
+    }
+
+
+@pytest.mark.parametrize(
+    "lines, args, expected",
+    [
+        # Merged where both hold (Windows: ranged<2 and >=1.5 is 1.9, sdist only), plain elsewhere (2.0, a wheel).
+        (
+            ["ranged>=1.5", 'ranged<2 ; sys_platform == "win32"'],
+            ["-p", "3.13", "-t", "linux-x86_64", "-t", "win-amd64"],
+            {("ranged", "2.0"): {"linux-x86_64": "wheel"}, ("ranged", "1.9"): {"win-amd64": "source"}},
+        ),
+        # manim's scipy>=1.13.0 with scipy>=1.15.0 ; python_full_version >= '3.13' (#835 review): the newest
+        # release meets both, so 3.13 checks the same release, in one row.
+        (
+            ["ranged>=1.5", "ranged>=1.9 ; python_full_version >= '3.13'"],
+            ["-p", "3.12", "-p", "3.13", "-t", "linux-x86_64"],
+            {("ranged", "2.0"): {"3.12 linux-x86_64": "wheel", "3.13 linux-x86_64": "wheel"}},
+        ),
+        # A patch release can't be decided on 3.13, but 2.0 meets the line either way...
+        (
+            ["ranged>=1.5", "ranged>=1.9 ; python_full_version >= '3.13.1'"],
+            ["-p", "3.13", "-t", "linux-x86_64"],
+            {("ranged", "2.0"): {"linux-x86_64": "wheel"}},
+        ),
+        # ...while here it may hold and leave out 2.0: unknown.
+        (
+            ["ranged>=1.5", "ranged<2 ; python_full_version >= '3.13.1'"],
+            ["-p", "3.13", "-t", "linux-x86_64"],
+            {("ranged", None): {"linux-x86_64": "unknown"}},
+        ),
+    ],
+)
+def test_requirements_name_required_under_markers_checked_per_target(
+    capsys, fake_pypi, tmp_path, lines, args, expected
+):
+    req = tmp_path / "requirements.txt"
+    req.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _, out, _ = run(capsys, str(req), *args, "--json")
+    assert _cells(out) == expected
+
+
+@pytest.mark.parametrize(
+    "lines, args, expected",
+    [
+        # A line naming a pre-release lets pip take pre-releases for the lines together: pip 26.3 installs
+        # tensorflow 2.22.0rc1 for tensorflow>=2.15 with tensorflow>=2.16.0rc0 on Linux (and grpcio 1.86.0rc1 for
+        # grpcio>=1.80 with grpcio>=1.85.0rc1 on macOS), not the newest final release.
+        (
+            ["prelib>=0.5", 'prelib>=1.0rc1 ; sys_platform == "linux"'],
+            ["-p", "3.13", "-t", "linux-x86_64", "-t", "win-amd64"],
+            {("prelib", "2.0rc1"): {"linux-x86_64": "source"}, ("prelib", "1.0"): {"win-amd64": "wheel"}},
+        ),
+        # Where that line may hold (a patch release on 3.13), pip may take 2.0rc1 or 1.0: unknown.
+        (
+            ["prelib>=0.5", 'prelib>=1.0rc1 ; python_full_version >= "3.13.1"'],
+            ["-p", "3.13", "-t", "linux-x86_64"],
+            {("prelib", None): {"linux-x86_64": "unknown"}},
+        ),
+    ],
+)
+def test_requirements_merged_lines_naming_a_pre_release_are_looked_up(
+    capsys, fake_pypi, tmp_path, lines, args, expected
+):
+    req = tmp_path / "requirements.txt"
+    req.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _, out, _ = run(capsys, str(req), *args, "--json")
+    assert _cells(out) == expected
+
+
+def test_requirements_header_counts_a_name_required_under_markers_once(capsys, fake_pypi, tmp_path):
+    req = tmp_path / "requirements.txt"
+    req.write_text("ranged==1.5 ; sys_platform == 'win32'\nranged==2.0 ; sys_platform != 'win32'\n", encoding="utf-8")
+    _, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--all")
+    assert "· requirements.txt · 1 package · Python 3.13" in out
+    _, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--json")
+    assert json.loads(out)["summary"]["packages"] == 1
+
+
+def test_requirements_identical_line_under_a_marker_stays_checked_on_undecided_targets(capsys, fake_pypi, tmp_path):
+    # vllm cpu.txt's `py-cpuinfo; platform_machine == "aarch64"` with common.txt's `py-cpuinfo` (#835 review): one
+    # row, confident on linux-armv7l too, where platform_machine can't be decided.
+    (tmp_path / "common.txt").write_text("unpinned\n", encoding="utf-8")
+    req = tmp_path / "cpu.txt"
+    req.write_text('-r common.txt\nunpinned; platform_machine == "aarch64"\n', encoding="utf-8")
+    code, out, _ = run(capsys, str(req), "-p", "3.12", "-t", "linux-x86_64,linux-aarch64,linux-armv7l", "--json")
+    assert _cells(out) == {
+        ("unpinned", "4.2"): {"linux-x86_64": "wheel", "linux-aarch64": "wheel", "linux-armv7l": "wheel"}
+    }
+    assert code == 0
+
+
+def test_pyproject_ranges_split_by_python_with_an_extra_are_checked(capsys, fake_pypi, tmp_path):
+    # litellm's pydantic: three ranges split by python_version, and the same name unmarked in an extra.
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname = 'demo'\nversion = '0'\ndependencies = [\n"
+        "  \"ranged>=1.5,<3; python_version < '3.14'\",\n"
+        "  \"ranged>=1.9,<3; python_version == '3.14'\",\n"
+        "  \"ranged>=2.0,<3; python_version >= '3.15'\",\n]\n"
+        "[project.optional-dependencies]\nmcp = ['ranged>=1.5,<3']\n",
+        encoding="utf-8",
+    )
+    code, out, _ = run(
+        capsys,
+        str(tmp_path / "pyproject.toml"),
+        "--all-extras",
+        "-p",
+        "3.13",
+        "-p",
+        "3.14",
+        "-t",
+        "linux-x86_64",
+        "--json",
+    )
+    cells = _cells(out)
+    assert {cell for results in cells.values() for cell in results.values()} == {"wheel"}
+    assert {version for _, version in cells} == {"2.0"} and code == 0
+
+
+def test_requirements_ranges_that_allow_nothing_together_are_a_refusal(capsys, fake_pypi, tmp_path):
+    req = tmp_path / "requirements.txt"
+    req.write_text("ranged>=2\nranged<2\n", encoding="utf-8")
+    code, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["results"]["linux-x86_64"] == "unknown" and code == 1
+    assert pkg["error"].startswith("no release matches <2,>=2")
+    assert pkg["error"].endswith("(the requirements for it allow no release together, so pip and uv refuse them)")
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        # The sha256 lists the Linux wheel: pip keeps only it where it fits (filter_unallowed_hashes). On Windows
+        # no listed file fits, so pip checks its pick against the sha512 too: unknown.
+        (
+            f"hashpkg==1.0 --hash=sha256:{'1' * 64} --hash=sha512:{'ab' * 64}",
+            {"linux-x86_64": "wheel", "win-amd64": "unknown"},
+        ),
+        # The sdist's sha256 fits everywhere: pip builds it, as with that hash alone.
+        (
+            f"hashpkg==1.0 --hash=sha256:{'3' * 64} --hash=sha512:{'ab' * 64}",
+            {"linux-x86_64": "source", "win-amd64": "source"},
+        ),
+    ],
+)
+def test_requirements_sha256_beside_sha512_decides_where_a_listed_file_fits(
+    capsys, fake_pypi, tmp_path, line, expected
+):
+    req = tmp_path / "requirements.txt"
+    req.write_text(line + "\n", encoding="utf-8")
+    _, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["results"] == expected
+
+
+@pytest.mark.parametrize("option", ["--cons", "--const", "--constrain="])
+def test_requirements_abbreviated_constraint_is_read(capsys, fake_pypi, tmp_path, option):
+    # pip 26.3 reads `--cons c.txt` as `--constraint c.txt` (optparse takes an unambiguous prefix).
+    (tmp_path / "c.txt").write_text("ranged==1.9\n", encoding="utf-8")
+    req = tmp_path / "requirements.txt"
+    sep = "" if option.endswith("=") else " "
+    req.write_text(f"{option}{sep}c.txt\nranged\n", encoding="utf-8")
+    _, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert _cells(out) == {("ranged", "1.9"): {"linux-x86_64": "source"}}
+
+
+@pytest.mark.parametrize(
+    "line", ["--cons https://releases.openstack.org/constraints/upper/2023.1", "--const ${CDIR}/c.txt"]
+)
+def test_requirements_abbreviated_unread_constraint_is_refused(capsys, fake_pypi, tmp_path, line):
+    req = tmp_path / "requirements.txt"
+    req.write_text(f"{line}\nnumpy\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert (
+        code == 2
+        and f"requirements.txt:1: {line.replace('/constraints/upper/2023.1', '/…')}: pip reads a constraints file"
+        in err
+    )
+    assert fake_pypi == []
+
+
+def test_requirements_abbreviated_requirement_is_read(capsys, fake_pypi, tmp_path):
+    (tmp_path / "base.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    req = tmp_path / "requirements.txt"
+    req.write_text("--requirem base.txt\n", encoding="utf-8")
+    _, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert _cells(out) == {("purewheel", "3.1"): {"linux-x86_64": "wheel"}}
+
+
+def test_requirements_sha512_hashes_are_unknown_not_unhashed(capsys, fake_pypi, tmp_path):
+    # pip 26.3 picks the wheel, checks it against the sha512 and refuses it; before, wheelgap dropped the hash and said
+    # `wheel`.
+    req = tmp_path / "requirements.txt"
+    req.write_text(f"purewheel==3.1 --hash=sha512:{'ab' * 64}\n", encoding="utf-8")
+    code, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "macos-arm64", "--json")
+    (pkg,) = json.loads(out)["packages"]
+    assert pkg["results"]["macos-arm64"] == "unknown" and code == 1
+    assert "lists sha512 hashes for purewheel, which wheelgap can't match" in pkg["error"]
+    assert fake_pypi == []
+
+
+def test_requirements_hashes_filter_files_by_sha256(capsys, fake_pypi, tmp_path):
+    # 1. only the sdist's hash -> reports source
+    req1 = tmp_path / "req1.txt"
+    req1.write_text("hashpkg==1.0 --hash=sha256:3333333333333333333333333333333333333333333333333333333333333333\n")
+    code, out, _ = run(capsys, str(req1), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    pkg = json.loads(out)["packages"][0]
+    assert code == 1 and pkg["results"]["linux-x86_64"] == "source"
+
+    # 2. the wheel's and the sdist's -> reports wheel (as today)
+    req2 = tmp_path / "req2.txt"
+    req2.write_text(
+        "hashpkg==1.0 \\\n"
+        "    --hash=sha256:1111111111111111111111111111111111111111111111111111111111111111 \\\n"
+        "    --hash=sha256:3333333333333333333333333333333333333333333333333333333333333333\n"
+    )
+    code, out, _ = run(capsys, str(req2), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    pkg = json.loads(out)["packages"][0]
+    assert code == 0 and pkg["results"]["linux-x86_64"] == "wheel"
+
+    # 3. only a Windows wheel's hash, checked on Linux -> reports missing
+    req3 = tmp_path / "req3.txt"
+    req3.write_text("hashpkg==1.0 --hash=sha256:2222222222222222222222222222222222222222222222222222222222222222\n")
+    code, out, _ = run(capsys, str(req3), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    pkg = json.loads(out)["packages"][0]
+    assert code == 1 and pkg["results"]["linux-x86_64"] == "missing"
+
+    # 4. no listed hash matches -> reports unknown with the message
+    req4 = tmp_path / "req4.txt"
+    req4.write_text("hashpkg==1.0 --hash=sha256:9999999999999999999999999999999999999999999999999999999999999999\n")
+    code, out, _ = run(capsys, str(req4), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    pkg = json.loads(out)["packages"][0]
+    assert code == 1 and pkg["results"]["linux-x86_64"] == "unknown"
+    assert "none of the hashes in req4.txt matches a file of hashpkg 1.0" in pkg["error"]
+
+    # 5. no hashes at all -> reports wheel (unchanged)
+    req5 = tmp_path / "req5.txt"
+    req5.write_text("hashpkg==1.0\n")
+    code, out, _ = run(capsys, str(req5), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    pkg = json.loads(out)["packages"][0]
+    assert code == 0 and pkg["results"]["linux-x86_64"] == "wheel"
+
+
+def test_requirement_line_option_pip_ignores_is_a_note(capsys, fake_pypi, tmp_path):
+    # xai-org/grok-1's requirements.txt has `jax[cuda12-pip]==0.4.25 -f https://...`: pip 26.3 ignores the -f there
+    # and installs the requirement from PyPI, so wheelgap checks it on PyPI and says it left the option out.
+    req = tmp_path / "requirements.txt"
+    req.write_text(
+        "purewheel==3.1\nfastlib[extra]==2.0.0 -f https://user:secret@example.invalid/wheels.html\n"
+        "nowheels==0.9 --find-links ./w\n",
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    results = {p["name"]: p["results"]["linux-x86_64"] for p in json.loads(out)["packages"]}
+    assert results == {"purewheel": "wheel", "fastlib": "wheel", "nowheels": "source"} and code == 1
+    assert err.count("wheelgap: note: requirements.txt:2: pip ignores -f after a requirement\n") == 1
+    assert "--find-links" not in err and "secret" not in err and "example.invalid" not in err
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "-q")
+    assert code == 1 and "pip ignores" not in err
+
+
+def _prelib(capsys, tmp_path, text, *argv):
+    req = tmp_path / "requirements.txt"
+    req.write_text(text, encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-t", "linux-x86_64", "--json", *argv)
+    return code, json.loads(out)["packages"] if code in (0, 1) else None, err
+
+
+@pytest.mark.parametrize("argv", [["-p", "3.13"], ["-p", "3.12,3.13"]])
+@pytest.mark.parametrize(
+    ("text", "version", "status"),
+    [
+        # pip 26.3: `--pre` then `demo>=0.5` installs demo-2.0rc1; without it, demo-1.0 (#634).
+        ("prelib>=0.5\n", "1.0", "wheel"),
+        ("--pre\nprelib>=0.5\n", "2.0rc1", "source"),
+        ("prelib>=0.5\n--pre\n", "2.0rc1", "source"),
+        ("prelib\n", "1.0", "wheel"),
+        ("--pre\nprelib\n", "2.0rc1", "source"),  # a bare name too
+        ("--all-releases prelib\nprelib\n", "2.0rc1", "source"),
+        ("--pre\n--only-final prelib\nprelib>=0.5\n", "1.0", "wheel"),
+        ("--pre\nprelib==1.0\n", "1.0", "wheel"),  # a pin isn't affected
+        ("--pre -r base.txt\n", "1.0", "wheel"),  # pip ignores --pre on a -r line
+        ("--pre -e ./local\nprelib>=0.5\n", "1.0", "wheel"),  # and on a -e line, a requirement line to pip
+        ("-e ./local --all-releases prelib\nprelib>=0.5\n", "2.0rc1", "source"),  # its parser applies this one
+    ],
+)
+def test_requirements_pre_picks_the_release_pip_installs(capsys, fake_pypi, tmp_path, text, version, status, argv):
+    (tmp_path / "base.txt").write_text("prelib>=0.5\n", encoding="utf-8")
+    code, packages, err = _prelib(capsys, tmp_path, text, *argv)
+    (pkg,) = packages
+    assert code == (1 if status == "source" else 0)
+    labels = [label for label in pkg["results"]]
+    assert {pkg["results"][label] for label in labels} == {status}
+    versions = {pkg["version"]} if "versions" not in pkg else set(pkg["versions"].values())
+    assert versions == {version}
+    if text != "--pre\nprelib==1.0\n":
+        assert "unpinned package (prelib), so the newest matching release was checked" in err
+
+
+def test_requirements_pre_on_a_simple_index(capsys, fake_simple, tmp_path):
+    code, packages, _ = _prelib(
+        capsys, tmp_path, "--pre\nprelib>=0.5\n", "-p", "3.13", "--index-url", "https://simple.example/simple"
+    )
+    assert code == 1 and packages[0]["version"] == "2.0rc1" and packages[0]["results"]["linux-x86_64"] == "source"
+    code, packages, _ = _prelib(
+        capsys, tmp_path, "prelib>=0.5\n", "-p", "3.13", "--index-url", "https://simple.example/simple"
+    )
+    assert code == 0 and packages[0]["version"] == "1.0"
+
+
+def test_requirements_no_binary_on_an_editable_line(capsys, fake_pypi, tmp_path):
+    # pip 26.3's parser callback applies `-e ./local --no-binary demo` to the whole install, though the line is a
+    # requirement to pip: with only wheels on the index it finds no demo.
+    code, packages, _ = _prelib(capsys, tmp_path, "-e ./local --no-binary prelib\nprelib==1.0\n", "-p", "3.13")
+    (pkg,) = [p for p in packages if p["name"] == "prelib"]
+    assert code == 1 and pkg["results"]["linux-x86_64"] == "source"
+
+
+def test_requirements_only_final_refuses_a_pinned_pre_release(capsys, fake_pypi, tmp_path):
+    code, packages, _ = _prelib(capsys, tmp_path, "--only-final :all:\nprelib==2.0rc1\n", "-p", "3.13")
+    assert code == 1 and packages[0]["results"]["linux-x86_64"] == "unknown"
+    assert "pip installs only final releases of prelib here (--only-final)" in packages[0]["error"]
+
+
+@pytest.mark.parametrize(
+    ("text", "noted"),
+    [
+        ("--prefer-binary\nprelib>=0.5\n", True),
+        ("--prefer-binary\nprelib\n", True),
+        ("--prefer-binary\nprelib==1.0\n", False),  # pinned: pip installs that release, wheel or not
+        ("prelib>=0.5\n", False),
+        ("prelib>=0.5 --prefer-binary\n", False),  # pip ignores it after a requirement (another note says so)
+    ],
+)
+def test_requirements_prefer_binary_note_only_for_unpinned(capsys, fake_pypi, tmp_path, text, noted):
+    code, _, err = _prelib(capsys, tmp_path, text, "-p", "3.13")
+    note = (
+        "wheelgap: note: requirements.txt:1 sets --prefer-binary: for an unpinned requirement pip may take an older "
+        "release that has a wheel, and wheelgap checked the newest\n"
+    )
+    assert code == 0 and (note in err) is noted
+    _, _, err = _prelib(capsys, tmp_path, text, "-p", "3.13", "-q")
+    assert "--prefer-binary:" not in err
+
+
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [("--pre", "base.txt:1 sets --pre"), ("--prefer-binary", "base.txt:1 sets --prefer-binary")],
+)
+def test_requirements_deps_refuses_pre_and_prefer_binary(capsys, fake_pypi, tmp_path, line, named):
+    (tmp_path / "base.txt").write_text(f"{line}\nprelib>=0.5\n", encoding="utf-8")
+    code, _, err = _prelib(capsys, tmp_path, "-r base.txt\n", "-p", "3.13", "--deps")
+    assert code == 2
+    assert (
+        f"requirements.txt: --deps can't follow this the way pip does ({named}, which changes the releases pip "
+        "picks for dependencies), so check a lockfile instead"
+    ) in err
+
+
+_INDEX_NOTE = (
+    "wheelgap: note: requirements.txt sets {}, which wheelgap doesn't read: its packages were checked on PyPI only, "
+    "so a package pip finds elsewhere may install differently\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("lines", "named"),
+    [
+        # PyTorch's install instructions: pip 26.3 installs torch-2.9.0+cpu for win_arm64 from the other index.
+        (["--extra-index-url https://user:secret@example.invalid/whl/cpu"], "--extra-index-url"),
+        (["-i https://user:secret@example.invalid/simple"], "--index-url"),
+        (["-ihttps://user:secret@example.invalid/simple"], "--index-url"),
+        (["--index-url=https://user:secret@example.invalid/simple"], "--index-url"),
+        (["--extra https://user:secret@example.invalid/simple"], "--extra-index-url"),  # optparse's abbreviation
+        (["--find-links ./wheels"], "--find-links"),
+        (["-f https://user:secret@example.invalid/wheels.html"], "--find-links"),
+        (["--no-index", "--find-links=./wheels"], "--no-index and --find-links"),
+        (
+            ["-i https://user:secret@example.invalid/a", "--extra-index-url https://example.invalid/b", "-f ./w"],
+            "--index-url, --extra-index-url and --find-links",
+        ),
+        (
+            ["--extra-index-url https://example.invalid/a", "--extra-index-url https://example.invalid/b"],
+            "--extra-index-url",
+        ),
+        (["--pre --extra-index-url https://user:secret@example.invalid/simple"], "--extra-index-url"),
+        (["--pypi-url https://user:secret@example.invalid/simple"], "--pypi-url"),  # pip's other name for -i
+    ],
+)
+def test_requirements_index_option_is_a_note(capsys, fake_pypi, tmp_path, lines, named):
+    # pip reads these lines and installs from the index or folder they name; wheelgap checks PyPI only (#632). The
+    # report is unchanged, and stderr says so, by the option's name only: its value may hold credentials.
+    req = tmp_path / "requirements.txt"
+    req.write_text("\n".join([*lines, "purewheel==3.1", ""]), encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 0 and json.loads(out)["packages"][0]["results"]["linux-x86_64"] == "wheel"
+    assert err.count(_INDEX_NOTE.format(named)) == 1
+    assert "secret" not in err and "example.invalid" not in err and "./w" not in err
+    code, _, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "-q")
+    assert code == 0 and "doesn't read" not in err  # -q drops it, as it drops the unpinned-package note
+
+
+def test_requirements_index_option_in_an_included_file_is_a_note(capsys, fake_pypi, tmp_path):
+    (tmp_path / "base.txt").write_text("--find-links https://user:secret@example.invalid/w.html\npurewheel==3.1\n")
+    req = tmp_path / "requirements.txt"
+    req.write_text("-r base.txt\nfastlib==2.0.0\n", encoding="utf-8")
+    code, _, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 0 and err.count(_INDEX_NOTE.format("--find-links")) == 1  # one note per input, named by its label
+    assert "secret" not in err
+
+
+def test_requirements_without_index_option_has_no_index_note(capsys, fake_pypi, tmp_path):
+    req = tmp_path / "requirements.txt"
+    # --trusted-host names no index, nor does its value; an -f after a requirement is ignored by pip (its own note
+    # says so), and so is an index option on a line with -r or -c: pip 26.3 reads the file and drops the rest.
+    (tmp_path / "base.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "c.txt").write_text("", encoding="utf-8")
+    req.write_text(
+        "--trusted-host -ifoo\n--find-links ./w -r base.txt\n-c c.txt --extra-index-url https://example.invalid/s\n"
+        "fastlib==2.0.0 -f ./w\n",
+        encoding="utf-8",
+    )
+    code, _, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 0 and "doesn't read" not in err
+    assert "requirements.txt:4: pip ignores -f after a requirement" in err
+
+
+def test_requirements_index_note_not_given_when_the_run_names_an_index(
+    capsys, fake_pypi, fake_simple, tmp_path, monkeypatch
+):
+    # With wheelgap's own --index-url (or a WHEELGAP_INDEX_URL mirror) the run doesn't check PyPI, so the note,
+    # which says it does, would be wrong.
+    req = tmp_path / "requirements.txt"
+    req.write_text("--extra-index-url https://example.invalid/simple\npurewheel==3.1\n", encoding="utf-8")
+    code, _, err = run(
+        capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--index-url", "https://simple.example/simple"
+    )
+    assert code in (0, 1) and "doesn't read" not in err
+    monkeypatch.setenv("WHEELGAP_INDEX_URL", "https://mirror.example.com/pypi")
+    code, _, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 0 and "doesn't read" not in err
+
+
+def test_requirements_include_cycle_exits_2(capsys, tmp_path, monkeypatch):
+    # pip refuses an include cycle, so wheelgap does too: exit code 2, and the same error with
+    # --github-annotations, since the file is parsed before any line is looked up (#603).
+    c1 = tmp_path / "c1.txt"
+    c1.write_text("-r c2.txt\nrequests==2.32.5\n", encoding="utf-8")
+    (tmp_path / "c2.txt").write_text("-r c1.txt\nidna==3.11\n", encoding="utf-8")
+    message = (
+        "c2.txt: -r c1.txt includes a file that is already being read (c1.txt -> c2.txt -> c1.txt); pip refuses this"
+    )
+    code, out, err = run(capsys, str(c1))
+    assert code == 2 and not out and message in err
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    code, out, err = run(capsys, str(c1), "--github-annotations")
+    assert code == 2 and not out and message in err
+
+
 def test_quiet_preserves_fail_on_missing(capsys, fake_pypi):
     code, out, err = run(capsys, "nowheels", "-p", "3.13", "-t", "linux", "--fail-on", "missing", "--quiet")
     assert code == 0 and not err
@@ -579,9 +1093,9 @@ def test_offline_refuses_a_pipfile_lock_mirror_on_wheelgap_index_url(capsys, tmp
     assert code == 2
     assert "Pipfile.lock needs the index for 2 packages (fastlib, purewheel)" in err
     # --index-url replaces the JSON API, so WHEELGAP_INDEX_URL's host doesn't count and they're skipped again.
-    index = "https://mirror.example.com/simple"
+    index_url = "https://mirror.example.com/simple"
     code, out, err = run(
-        capsys, str(path), "--offline", "--index-url", index, "-p", "3.13", "-t", "linux-x86_64", "--json"
+        capsys, str(path), "--offline", "--index-url", index_url, "-p", "3.13", "-t", "linux-x86_64", "--json"
     )
     assert code == 0, err
     assert len(json.loads(out)["skipped"]) == 2
@@ -603,6 +1117,32 @@ def test_poetry_lock_private_index_with_no_files_is_not_looked_up(capsys, tmp_pa
     assert data["skipped"] == [{"name": "acme-utils", "reason": "private index"}]
     assert not data["packages"]
     assert not any("acme" in url for url in fake_pypi)
+
+
+def test_poetry_lock_empty_files_are_looked_up_on_the_index(capsys, tmp_path, fake_pypi):
+    # Poetry writes `files = []` when the source gave it no hashes, and then installs the best file the index has.
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "fastlib"\nversion = "2.0.0"\ndescription = ""\noptional = false\n'
+        'python-versions = ">=3.9"\ngroups = ["main"]\nfiles = []\n\n[metadata]\nlock-version = "2.1"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 0, err  # used to be "missing", as if the release had no files at all
+    assert json.loads(out)["packages"][0]["results"] == {"linux-x86_64": "wheel"}
+    assert any("fastlib" in url for url in fake_pypi)
+
+
+def test_poetry_lock_empty_files_from_a_private_index_are_skipped(capsys, tmp_path, fake_pypi):
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "fastlib"\nversion = "2.0.0"\ngroups = ["main"]\nfiles = []\n\n'
+        '[package.source]\ntype = "legacy"\nurl = "https://pkgs.example.com/simple"\nreference = "private"\n\n'
+        '[metadata]\nlock-version = "2.1"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 0, err
+    assert json.loads(out)["skipped"] == [{"name": "fastlib", "reason": "private index"}]
+    assert fake_pypi == []
 
 
 def test_offline_allows_a_private_index_package_with_no_files(capsys, tmp_path, fake_pypi):
@@ -706,6 +1246,10 @@ def test_list_targets_rejects_invalid_compatibility_version(capsys):
     assert code == 2 and not out
     assert "can't parse glibc version" in err
 
+    code, out, err = run(capsys, "--list-targets", "--glibc", "2")
+    assert code == 2 and not out
+    assert "glibc version '2' needs a minor version too" in err
+
 
 def test_defaults_from_pyproject(capsys, fixtures):
     code, out, _ = run(capsys, str(fixtures / "configproj"), "--json")
@@ -725,6 +1269,66 @@ def test_bad_pyproject_exit_2(capsys, fixtures, tmp_path):
     assert code == 2 and "glibc must be a string" in err
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+def test_missing_requirements_in_is_not_a_pypi_package(capsys, tmp_path, monkeypatch, fake_pypi, as_json):
+    # A mistyped .in file is a missing input, not a requirement to query on PyPI.
+    monkeypatch.chdir(tmp_path)
+    args = ["requirements-dev.in", "-p", "3.13", "-t", "linux-x86_64"]
+    if as_json:
+        args.append("--json")
+    code, out, err = run(capsys, *args)
+    assert code == 2
+    assert "requirements-dev.in: no such file" in err
+    assert not fake_pypi
+    if as_json:
+        assert json.loads(out)["error"] == {
+            "type": "SourceError",
+            "message": "requirements-dev.in: no such file",
+        }
+    else:
+        assert not out
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_dockerfile_missing_path(capsys, tmp_path, monkeypatch, fake_pypi, as_json):
+    monkeypatch.chdir(tmp_path)
+    args = ["--dockerfile", "nope"]
+    if as_json:
+        args.append("--json")
+    code, out, err = run(capsys, *args)
+    assert code == 2
+    assert err == "wheelgap: error: --dockerfile nope: no such file\n"
+    assert not fake_pypi
+    if as_json:
+        assert json.loads(out)["error"] == {
+            "message": "--dockerfile nope: no such file",
+            "type": "DockerfileError",
+        }
+    else:
+        assert not out
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_dockerfile_folder(capsys, tmp_path, monkeypatch, fake_pypi, as_json):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "docker").mkdir()
+    args = ["--dockerfile", "docker"]
+    if as_json:
+        args.append("--json")
+    code, out, err = run(capsys, *args)
+    assert code == 2
+    expected = "--dockerfile docker: is a folder; pass the Dockerfile in it, e.g. docker/Dockerfile"
+    assert err == f"wheelgap: error: {expected}\n"
+    assert not fake_pypi
+    if as_json:
+        assert json.loads(out)["error"] == {
+            "message": expected,
+            "type": "DockerfileError",
+        }
+    else:
+        assert not out
+
+
 def test_json_reports_input_errors_on_stdout(capsys, fixtures, tmp_path):
     def json_error(*argv):
         code, out, err = run(capsys, *argv, "--json")
@@ -740,6 +1344,21 @@ def test_json_reports_input_errors_on_stdout(capsys, fixtures, tmp_path):
     error = json_error(missing)
     assert set(error) == {"message", "type"} and "nonexistent.lock" in error["message"]
     assert plain_out(missing) == ""
+
+    missing_dockerfile = str(tmp_path / "nonexistent_dockerfile")
+    error = json_error("--dockerfile", missing_dockerfile)
+    assert error == {
+        "message": f"--dockerfile {missing_dockerfile}: no such file",
+        "type": "DockerfileError",
+    }
+    assert plain_out("--dockerfile", missing_dockerfile) == ""
+
+    (tmp_path / "docker_dir").mkdir()
+    error = json_error("--dockerfile", str(tmp_path / "docker_dir"))
+    assert set(error) == {"message", "type"}
+    assert error["type"] == "DockerfileError"
+    assert "is a folder; pass the Dockerfile in it" in error["message"]
+    assert plain_out("--dockerfile", str(tmp_path / "docker_dir")) == ""
 
     error = json_error("six", "-t", "nosuchplatform")
     assert error["type"] == "TargetError" and "nosuchplatform" in error["message"]
@@ -789,7 +1408,10 @@ def test_python_version_file_several_lines_and_patch_versions(capsys, fixtures, 
     project = project_with_lock(tmp_path, fixtures)
     (project / ".python-version").write_text("3.13.1\n# both builds\n\n3.14t\n", encoding="utf-8")
     _, out, _ = run(capsys, str(project), "-t", "win-amd64", "--json")
-    assert [t["python"] for t in json.loads(out)["targets"]] == ["3.13", "3.14t"]
+    targets = json.loads(out)["targets"]
+    assert [t["python"] for t in targets] == ["3.13", "3.14t"]
+    assert targets[0]["python_patch"] == "3.13.1"
+    assert "python_patch" not in targets[1]
 
 
 def test_flags_beat_python_version_file(capsys, fixtures, tmp_path):
@@ -841,23 +1463,34 @@ def test_empty_python_flag_is_an_error(capsys, fixtures, flag, as_json):
         assert not out
 
 
+@pytest.mark.parametrize("python", ['""', '["3.13", ""]', '","', '["3.13", " , "]'])
 @pytest.mark.parametrize("as_json", [False, True])
-def test_empty_python_in_config_is_an_error(capsys, fixtures, tmp_path, as_json):
+def test_empty_python_in_config_is_an_error(capsys, fixtures, tmp_path, as_json, python):
     project = project_with_lock(tmp_path, fixtures)
-    (project / "pyproject.toml").write_text('[tool.wheelgap]\npython = [""]\n', encoding="utf-8")
+    (project / "pyproject.toml").write_text(f"[tool.wheelgap]\npython = {python}\n", encoding="utf-8")
     args = [str(project), "-t", "linux-x86_64"]
     if as_json:
         args.append("--json")
     code, out, err = run(capsys, *args)
     assert code == 2
-    assert "wheelgap: error: no Python version given (-p is empty)" in err
+    # The setting is the cause, so the message names it: the run never sees -p.
+    message = '[tool.wheelgap] python is empty: remove it to use the default, or list versions like ["3.13"]'
+    assert f"wheelgap: error: {project / 'pyproject.toml'}: {message}" in err
     if as_json:
         assert json.loads(out)["error"] == {
-            "message": "no Python version given (-p is empty)",
-            "type": "TargetError",
+            "message": f"{project / 'pyproject.toml'}: {message}",
+            "type": "SourceError",
         }
     else:
         assert not out
+
+
+def test_empty_python_list_in_config_takes_the_default(capsys, fixtures, tmp_path):
+    project = project_with_lock(tmp_path, fixtures)
+    (project / "pyproject.toml").write_text("[tool.wheelgap]\npython = []\n", encoding="utf-8")
+    # An empty list is "not set", as before: the run takes the default Python rather than failing.
+    _, out, _ = run(capsys, str(project), "-t", "win-amd64", "--json")
+    assert [t["python"] for t in json.loads(out)["targets"]] == [cli.running_python()]
 
 
 @pytest.mark.parametrize("as_json", [False, True])
@@ -1313,6 +1946,21 @@ def test_requirements_constraint_picks_the_checked_release(tmp_path, fake_pypi, 
     assert "1.9" in out and "source" in out
 
 
+def test_requirements_requirement_inside_constraints_file_is_checked(tmp_path, fake_pypi, capsys):
+    # A -r inside a constraints file is requirements, not more constraints (#602): psycopg2 is
+    # checked (and builds from source here) instead of being silently skipped.
+    path = tmp_path / "a.txt"
+    path.write_text("-c cons.txt\nrequests==2.32.5\n", encoding="utf-8")
+    (tmp_path / "cons.txt").write_text("-r extra.txt\nurllib3<3\n", encoding="utf-8")
+    (tmp_path / "extra.txt").write_text("psycopg2==2.9.11\n", encoding="utf-8")
+    code, out, _ = run(capsys, str(path), "-p", "3.14", "-t", "linux-x86_64", "--json")
+    assert code == 1
+    packages = {p["name"]: p for p in json.loads(out)["packages"]}
+    assert packages["psycopg2"]["results"] == {"linux-x86_64": "source"}
+    assert packages["psycopg2"]["version"] == "2.9.11"
+    assert set(packages) == {"psycopg2", "requests"}
+
+
 def test_requirements_marker_constraint_is_unknown(tmp_path, fake_pypi, capsys):
     path = tmp_path / "requirements.txt"
     path.write_text("ranged\n-c constraints.txt\n", encoding="utf-8")
@@ -1355,6 +2003,271 @@ def test_lock_inside_requires_python_stays_offline(capsys, fake_pypi, tmp_path):
     code, _, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", "linux-x86_64")
     assert code == 0 and "note:" not in err
     assert fake_pypi == []
+
+
+def environments_lock(*markers):
+    """A uv.lock as uv writes it for `[tool.uv] environments = [markers]`: the wheels for other platforms are left
+    out (uv 0.13.1 keeps only the Linux x86_64 ones for the first marker in LINUX_ONLY)."""
+    supported = "supported-markers = [\n" + "".join(f"    {json.dumps(m)},\n" for m in markers) + "]\n"
+    return LOCK_312_ONLY.replace('"==3.12.*"\n', '">=3.12"\n' + supported)
+
+
+LINUX_ONLY = ("platform_machine == 'x86_64' and sys_platform == 'linux'",)
+
+
+def test_lock_environments_refuse_a_target_outside_them(capsys, fake_pypi, tmp_path):
+    # Without the check, win-amd64 would read `source`: a gap that only says the lock left Windows out.
+    (tmp_path / "uv.lock").write_text(environments_lock(*LINUX_ONLY), encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", "linux-x86_64,win-amd64,macos-arm64")
+    assert code == 2 and out == ""
+    assert "uv.lock: this lock doesn't cover win-amd64, macos-arm64: it was locked for `[tool.uv] environments`" in err
+    assert "(platform_machine == 'x86_64' and sys_platform == 'linux'), so `uv sync` fails there" in err
+    assert "of the targets asked for it covers linux-x86_64 (" in err
+    assert fake_pypi == []
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", "win-amd64", "--json")
+    assert code == 2 and "it covers none of the targets asked for" in err
+    assert "this lock doesn't cover win-amd64" in json.loads(out)["error"]["message"]
+    # --online looks the locked packages up again, but not the ones the lock left out.
+    assert run(capsys, str(tmp_path), "-p", "3.12", "-t", "win-amd64", "--online")[0] == 2
+
+
+def test_lock_environments_in_a_lock_uv_wrote(capsys, fake_pypi, fixtures):
+    code, out, err = run(capsys, str(fixtures / "uvenvironments"), "-p", "3.13", "--json")
+    data = json.loads(out)
+    assert code == 0 and [t["platform"] for t in data["targets"]] == ["linux-x86_64"]
+    assert "which leave out linux-aarch64, macos-arm64, win-amd64: checking the default targets it covers" in err
+    assert [(p["name"], p["results"]) for p in data["packages"]] == [("markupsafe", {"linux-x86_64": "wheel"})]
+    assert fake_pypi == []
+
+
+def test_lock_environments_leave_covered_targets_alone(capsys, fake_pypi, tmp_path):
+    answers = []
+    for lock in (environments_lock(*LINUX_ONLY), environments_lock()):  # the second has no limit
+        (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+        code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", "linux-x86_64", "--json")
+        assert code == 0 and "note:" not in err
+        answers.append(json.loads(out))
+    assert answers[0] == answers[1]
+    assert answers[0]["packages"][0]["results"] == {"linux-x86_64": "wheel"}
+
+
+def test_lock_environments_narrow_the_default_targets(capsys, fake_pypi, tmp_path):
+    (tmp_path / "uv.lock").write_text(environments_lock("sys_platform == 'linux'"), encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "--json")
+    assert [t["platform"] for t in json.loads(out)["targets"]] == ["linux-x86_64", "linux-aarch64"]
+    assert (
+        "wheelgap: note: uv.lock is locked for `[tool.uv] environments` only, which leave out macos-arm64, "
+        "win-amd64: checking the default targets it covers (linux-x86_64, linux-aarch64)\n"
+    ) in err
+    assert code == 1  # the lock's own gap on linux-aarch64 still counts
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "--json", "-q")
+    assert [t["platform"] for t in json.loads(out)["targets"]] == ["linux-x86_64", "linux-aarch64"] and err == ""
+    # The same platforms asked for by name are an error, and so is a lock that covers no default target.
+    assert run(capsys, str(tmp_path), "-p", "3.12", "-t", ",".join(DEFAULT_PLATFORMS))[0] == 2
+    (tmp_path / "uv.lock").write_text(environments_lock("sys_platform == 'emscripten'"), encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path), "-p", "3.12")
+    assert code == 2 and "it covers none of the targets asked for" in err and "note:" not in err
+
+
+def test_lock_environments_narrow_the_default_targets_in_diff(capsys, fake_pypi, tmp_path):
+    old, new = tmp_path / "old" / "uv.lock", tmp_path / "new" / "uv.lock"
+    for lock in (old, new):
+        lock.parent.mkdir()
+        lock.write_text(environments_lock("sys_platform == 'linux'"), encoding="utf-8")
+    code, _, err = run(capsys, "diff", str(old), str(new), "-p", "3.12")
+    assert code == 0 and "checking the default targets it covers (linux-x86_64, linux-aarch64)" in err
+    # A platform the new lock gives up is refused, not dropped.
+    old.write_text(environments_lock(), encoding="utf-8")
+    code, _, err = run(capsys, "diff", str(old), str(new), "-p", "3.12")
+    assert code == 2 and "this lock doesn't cover macos-arm64, win-amd64" in err
+    # A side that isn't a uv.lock leaves out nothing, so nothing is dropped: what the lock gives up is refused.
+    req = tmp_path / "requirements.txt"
+    req.write_text("markupsafe==3.0.2\n", encoding="utf-8")
+    old.write_text(environments_lock("sys_platform == 'linux'"), encoding="utf-8")
+    assert run(capsys, "diff", str(req), str(new), "-p", "3.12")[0] == 2
+    assert run(capsys, "diff", str(new), str(req), "-p", "3.12")[0] == 2
+
+
+def test_lock_environments_leave_out_advisory_targets(capsys, fake_pypi, tmp_path):
+    (tmp_path / "uv.lock").write_text(environments_lock(*LINUX_ONLY), encoding="utf-8")
+    args = ("-p", "3.12", "-t", "linux-x86_64,win-amd64", "--advisory", "win-amd64", "--json")
+    code, out, err = run(capsys, str(tmp_path), *args)
+    assert code == 0 and [t["platform"] for t in json.loads(out)["targets"]] == ["linux-x86_64"]
+    assert "which leave out the advisory targets win-amd64: not checking them" in err
+    # Asked for and required, it's still an error.
+    assert run(capsys, str(tmp_path), "-p", "3.12", "-t", "linux-x86_64,win-amd64")[0] == 2
+
+
+def test_lock_environments_narrowing_keeps_advisory_targets(capsys, fake_pypi, tmp_path):
+    (tmp_path / "uv.lock").write_text(environments_lock("sys_platform == 'linux'"), encoding="utf-8")
+    code, out, _ = run(capsys, str(tmp_path), "-p", "3.12", "--json", "--advisory", "linux-aarch64,win-amd64")
+    assert code == 0 and json.loads(out)["advisory"] == ["linux-aarch64"]
+
+
+@pytest.mark.parametrize(
+    "marker,python,covered",
+    [
+        ("python_full_version < '3.14' and sys_platform == 'linux'", "3.13", True),
+        ("python_full_version < '3.14' and sys_platform == 'linux'", "3.14", False),
+        ("python_full_version >= '3.14'", "3.13", False),
+        ("python_full_version >= '3.14'", "3.14t", True),
+        ("platform_python_implementation == 'CPython'", "3.13", True),
+        ("platform_python_implementation == 'PyPy'", "3.13", False),
+        ("implementation_name == 'cpython' and os_name == 'posix'", "3.13", True),
+        ("platform_machine == 'aarch64'", "3.13", False),
+        ("sys_platform != 'emscripten'", "3.13", True),
+        ("(sys_platform == 'darwin' or sys_platform == 'linux') and python_version < '3.14'", "3.13", True),
+    ],
+)
+def test_lock_environment_markers_are_evaluated_for_the_target(capsys, fake_pypi, tmp_path, marker, python, covered):
+    (tmp_path / "uv.lock").write_text(environments_lock(marker), encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path), "-p", python, "-t", "linux-x86_64")
+    assert ("this lock doesn't cover linux-x86_64" in err) is not covered
+    assert (code == 2) is not covered
+
+
+def test_lock_environments_cover_a_target_if_any_marker_holds(capsys, fake_pypi, tmp_path):
+    lock = environments_lock("sys_platform == 'win32'", "sys_platform == 'linux'")
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path), "-p", "3.12,3.13", "-t", "linux-x86_64,win-amd64,macos-arm64")
+    assert code == 2 and "this lock doesn't cover 3.12 macos-arm64, 3.13 macos-arm64: " in err
+    assert "it covers 3.12 linux-x86_64, 3.12 win-amd64, 3.13 linux-x86_64, 3.13 win-amd64 (" in err
+
+
+def test_lock_environments_cover_a_default_platform_for_some_pythons_only(capsys, fake_pypi, tmp_path):
+    # Python 3.14 was asked for, so leaving it out quietly would hide that `uv sync` fails there.
+    lock = environments_lock("python_full_version < '3.14' and sys_platform == 'linux'")
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path), "-p", "3.13,3.14")
+    assert code == 2 and "which leave out macos-arm64, win-amd64: checking" in err
+    assert "this lock doesn't cover 3.14 linux-x86_64, 3.14 linux-aarch64: " in err
+
+
+@pytest.mark.parametrize("strategy", [None, "cross_platform = false"])
+def test_old_single_platform_pdm_lock_has_unknown_coverage(capsys, fixtures, fake_pypi, tmp_path, strategy):
+    # Generated by PDM 2.15.4 with --strategy no_cross_platform on Linux x86_64; the legacy key says the same.
+    lock = fixtures / "pdm-single-platform" / "pdm.lock"
+    if strategy is not None:
+        text = lock.read_text(encoding="utf-8")
+        lock = tmp_path / "pdm.lock"
+        lock.write_text(text.replace('strategy = ["inherit_metadata"]', strategy), encoding="utf-8")
+    code, out, err = run(capsys, str(lock), "-p", "3.11", "-t", "linux-x86_64,win-amd64", "--json")
+    assert code == 1
+    assert json.loads(out)["packages"][0]["results"] == {"linux-x86_64": "unknown", "win-amd64": "unknown"}
+    assert "locked for a single machine" in err
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize("strategy", ['strategy = ["cross_platform"]', ""])
+def test_old_cross_platform_pdm_lock_checks_all_targets(capsys, fixtures, fake_pypi, tmp_path, strategy):
+    text = (fixtures / "pdm-single-platform" / "pdm.lock").read_text(encoding="utf-8")
+    lock = tmp_path / "pdm.lock"
+    lock.write_text(text.replace('strategy = ["inherit_metadata"]', strategy), encoding="utf-8")
+    code, out, _ = run(capsys, str(lock), "-p", "3.11", "-t", "linux-x86_64,win-amd64", "--json")
+    assert code == 1
+    assert json.loads(out)["packages"][0]["results"] == {"linux-x86_64": "wheel", "win-amd64": "missing"}
+    assert fake_pypi == []
+
+
+def test_pdm_lock_targets_refuse_a_target_outside_them(capsys, fake_pypi, fixtures):
+    # What PDM 2.29.7 writes for `pdm lock --platform linux --python "==3.13.*"`. MarkupSafe has macOS and aarch64
+    # wheels on PyPI, but the lock kept only the x86_64 Linux ones: these used to be false `source` gaps.
+    lock = fixtures / "pdmtargets" / "pdm.lock"
+    code, out, err = run(capsys, str(lock), "-p", "3.13", "-t", "macos-arm64,linux-aarch64,linux-x86_64", "--json")
+    assert code == 2
+    message = json.loads(out)["error"]["message"]
+    assert message == (
+        "pdm.lock: this lock doesn't cover 3.13 macos-arm64, 3.13 linux-aarch64: it was locked for `pdm lock` targets "
+        "only (requires_python ==3.13.*, platform manylinux_2_40_x86_64), so `pdm install` fails there and the lock "
+        "leaves out the packages and wheels other environments need; of the targets asked for it covers 3.13 "
+        "linux-x86_64 (to check the others, lock for them too with `pdm lock --append --platform ... --python ...`)"
+    )
+    assert err == f"wheelgap: error: {message}\n"
+    # glibc 2.36 is older than the lock's manylinux_2_40, which PDM installs anyway (with a warning).
+    code, out, err = run(capsys, str(lock), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 0 and json.loads(out)["packages"][0]["results"] == {"linux-x86_64": "wheel"}
+    assert run(capsys, str(lock), "-p", "3.14", "-t", "linux-x86_64")[0] == 2  # outside requires_python
+    # The default platforms are narrowed to the ones it covers, as for a uv.lock.
+    code, out, err = run(capsys, str(lock), "-p", "3.13", "--json")
+    assert code == 0 and [t["platform"] for t in json.loads(out)["targets"]] == ["linux-x86_64"]
+    assert (
+        "wheelgap: note: pdm.lock is locked for `pdm lock` targets only, which leave out linux-aarch64, "
+        "macos-arm64, win-amd64: checking the default targets it covers (linux-x86_64)\n"
+    ) in err
+    assert fake_pypi == []
+
+
+def test_pdm_lock_targets_name_the_default_python_when_it_is_the_cause(
+    capsys, fake_pypi, fixtures, tmp_path, monkeypatch
+):
+    # No -p, `python` setting or .python-version: the running Python, which the lock's ==3.13.* leaves out.
+    monkeypatch.setattr(cli, "running_python", lambda: "3.15")
+    (tmp_path / "pdm.lock").write_bytes((fixtures / "pdmtargets" / "pdm.lock").read_bytes())
+    code, out, err = run(capsys, str(tmp_path / "pdm.lock"))
+    assert code == 2
+    assert "this lock doesn't cover 3.15 linux-x86_64, 3.15 linux-aarch64, 3.15 macos-arm64, 3.15 win-amd64: " in err
+    assert err.rstrip().endswith(
+        "; Python 3.15 is the default, the one wheelgap runs on (no -p, `python` setting or .python-version): "
+        "pass -p 3.13 for a Python the lock covers, or run `pdm lock --append --python 3.15` to lock for it"
+    )
+    # With -p the Python was asked for, so there's no hint, but the message still names it.
+    code, out, err = run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.15", "-t", "linux-x86_64")
+    assert code == 2 and "doesn't cover 3.15 linux-x86_64: " in err and "is the default" not in err
+
+
+def test_pdm_lock_targets_say_when_free_threading_is_the_cause(capsys, fake_pypi, fixtures, tmp_path):
+    text = (fixtures / "pdmtargets" / "pdm.lock").read_text(encoding="utf-8")
+    text = text.replace(
+        'platform = "manylinux_2_40_x86_64"\n',
+        'platform = "manylinux_2_40_x86_64"\nimplementation = "cpython"\ngil_disabled = false\n',
+    )
+    (tmp_path / "pdm.lock").write_text(text.replace("==3.13.*", ">=3.13"), encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.14t", "-t", "linux-x86_64")
+    assert code == 2 and "doesn't cover 3.14t linux-x86_64: " in err
+    assert "(requires_python >=3.13, platform manylinux_2_40_x86_64, implementation cpython, gil_disabled false)" in err
+    assert run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.14", "-t", "linux-x86_64")[0] == 0
+
+
+def test_pdm_lock_targets_that_a_target_cannot_decide_are_not_guessed(capsys, fake_pypi, fixtures, tmp_path):
+    text = (fixtures / "pdmtargets" / "pdm.lock").read_text(encoding="utf-8")
+    (tmp_path / "pdm.lock").write_text(text.replace('"==3.13.*"', '">=3.13.2"'), encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2 and out == ""
+    assert "can't tell whether this lock covers 3.13 linux-x86_64: it was locked for `pdm lock` targets only" in err
+    assert "`pdm install` fails outside them; check targets the lock targets decide" in err
+
+
+@pytest.mark.parametrize("targets", ['"linux"', '["linux"]', "[{requires_python = 3}]", '[{gil_disabled = "no"}]'])
+def test_pdm_lock_targets_must_be_tables(capsys, tmp_path, targets):
+    (tmp_path / "pdm.lock").write_text(f"[metadata]\ntargets = {targets}\n", encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path / "pdm.lock"), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2 and "`metadata.targets`" in err
+
+
+@pytest.mark.parametrize(
+    "marker,target",
+    [
+        ("platform_release == '6.1'", "linux-x86_64"),  # nothing a target fixes
+        ("platform_machine == 'AMD64'", "win32"),  # 32-bit Python on 64-bit Windows says AMD64 or ARM64
+        ("python_full_version >= '3.12.4'", "linux-x86_64"),  # 3.12.0 no, 3.12.9 yes
+        ("not a marker", "linux-x86_64"),
+    ],
+)
+def test_lock_environments_that_a_target_cannot_decide_are_not_guessed(capsys, fake_pypi, tmp_path, marker, target):
+    (tmp_path / "uv.lock").write_text(environments_lock(marker), encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", target)
+    assert code == 2 and out == ""
+    assert f"uv.lock: can't tell whether this lock covers {target}: it was locked for" in err
+    # A marker that does hold settles it, whatever the others say.
+    (tmp_path / "uv.lock").write_text(environments_lock(marker, "os_name != 'java'"), encoding="utf-8")
+    assert run(capsys, str(tmp_path), "-p", "3.12", "-t", target)[0] != 2
+
+
+def test_lock_environments_must_be_a_list_of_markers(capsys, tmp_path):
+    lock = LOCK_312_ONLY.replace("version = 1\n", "version = 1\nsupported-markers = \"sys_platform == 'linux'\"\n", 1)
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", "linux-x86_64")
+    assert code == 2 and "uv.lock: `supported-markers` isn't a list of strings" in err
 
 
 def test_failed_recheck_keeps_the_lock_answers(capsys, tmp_path, monkeypatch):
@@ -1758,8 +2671,11 @@ def test_ignored_missing_with_counted_source_passes_fail_on_missing(capsys, fixt
     assert "2 of 5 packages have gaps: 2 will build from source." in out
     assert "can't install" not in out
     assert "Source builds are allowed (--fail-on missing), so this run passes." in out
-    assert "purewheel  3.1      ✓             ✓\n" in out  # a wheel on an ignored target isn't marked
-    assert "puresdist  1.0      ● source      ✗ missing (ignored)\n" in out
+    # The added "via" hints widen the package column; assert cells rather than fixed padding.
+    assert any(line.split() == ["purewheel", "3.1", "✓", "✓"] for line in out.splitlines())
+    assert any(
+        line.split() == ["puresdist", "1.0", "●", "source", "✗", "missing", "(ignored)"] for line in out.splitlines()
+    )
 
 
 def test_cell_marks_only_ignored_gaps():
@@ -2149,7 +3065,8 @@ JSON_TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boo
 
 def _check_schema(value, schema, root, where="$"):
     """Validate `value` against the JSON Schema keywords the output schema uses, and no others."""
-    known = {"$ref", "type", "enum", "minimum", "required", "properties", "additionalProperties", "items"}
+    known = {"$ref", "type", "enum", "minimum", "required", "properties", "additionalProperties", "items", "minItems"}
+    known.add("oneOf")
     annotations = {"$schema", "$id", "$defs", "title", "description"}
     assert set(schema) <= known | annotations, f"{where}: the test doesn't check {set(schema) - known - annotations}"
     if "$ref" in schema:
@@ -2167,7 +3084,14 @@ def _check_schema(value, schema, root, where="$"):
         assert value in schema["enum"], (where, value)
     if "minimum" in schema:
         assert value >= schema["minimum"], (where, value)
+    if "minItems" in schema and isinstance(value, list):
+        assert len(value) >= schema["minItems"], (where, value)
     if isinstance(value, dict):
+        if "oneOf" in schema:
+            # The fix plan has exactly one of two sets of required keys.
+            for choice in schema["oneOf"]:
+                assert set(choice) == {"required"}, (where, choice)
+            assert sum(set(choice["required"]) <= set(value) for choice in schema["oneOf"]) == 1, (where, value)
         properties = schema.get("properties", {})
         assert set(schema.get("required", [])) <= set(value), (where, sorted(value))
         for key, item in value.items():
@@ -2196,12 +3120,31 @@ def _assert_matches_output_schema(data):
     assert isinstance(data, dict)
     for key in ("version", "sources", "targets", "packages", "skipped", "ignored", "ignored_targets", "summary"):
         assert key in data
+    if "fix_summary" in data:
+        fs = data["fix_summary"]
+        assert fs["gaps"] == sum(v for k, v in fs.items() if k != "gaps")
+        kinds = [
+            e.get("reason") if e.get("reason") in ("not_looked_up", "uv_may_fork") else e["kind"]
+            for p in data["packages"]
+            for e in p.get("fix", {}).values()
+        ]
+        assert fs == {"gaps": len(kinds), **{k: kinds.count(k) for k in set(fs) - {"gaps"}}}
+        # A gap wheel is the fallback exactly where its cell's fix is an upgrade, with that wheel beside it (#827).
+        for wheel in data.get("gap_wheels", []):
+            cells = [
+                p["fix"][wheel["target"]]
+                for p in data["packages"]
+                if (p["name"], p["version"]) == (wheel["name"], wheel["version"])
+                and wheel["target"] in p.get("fix", {})
+            ]
+            assert wheel["unofficial"] is True and cells
+            assert wheel["fallback"] == any(c["kind"] == "upgrade" and c["gap_wheel"] is not None for c in cells)
     assert isinstance(data["version"], str) and data["version"]
     assert isinstance(data["sources"], list) and all(isinstance(s, str) for s in data["sources"])
     assert isinstance(data["ignored"], list) and all(isinstance(s, str) for s in data["ignored"])
     labels = []
     for t in data["targets"]:
-        assert set(t) == {"label", "python", "platform"}
+        assert set(t) == {"label", "python", "platform"} | ({"python_patch"} if "python_patch" in t else set())
         assert all(isinstance(t[k], str) and t[k] for k in t)
         labels.append(t["label"])
     ignored_on = {}
@@ -2221,14 +3164,24 @@ def _assert_matches_output_schema(data):
             "results",
             "rejected",
             "via",
+            "direct",
+            "issues_url",
+            "tracker_url",
             "build_requires",
+            "build_needs",
+            "no_compiled_files",
             "notes",
             "build_lab",
             "bundled",
             "bundled_version_differs",
             "conda_forge",
+            "piwheels",
             "suggest",
             "last_with_wheel",
+            "gap_wheel",
+            "fix",
+            "pip_refuses",
+            "unknown_reasons",
         }
         assert isinstance(pkg["name"], str) and pkg["name"]
         assert pkg["version"] is None or isinstance(pkg["version"], str)
@@ -2248,12 +3201,32 @@ def _assert_matches_output_schema(data):
             for label, path in pkg["via"].items():
                 assert label in labels
                 assert isinstance(path, list) and all(isinstance(s, str) for s in path)
+        if "direct" in pkg:  # gap targets only, each with at least one name
+            assert isinstance(pkg["direct"], dict) and set(pkg["direct"]) <= set(pkg["rejected"])
+            assert all(names and all(isinstance(n, str) for n in names) for names in pkg["direct"].values())
+        if "issues_url" in pkg:
+            assert pkg["issues_url"] is None or isinstance(pkg["issues_url"], str)
+        if "tracker_url" in pkg:  # a gap's page on the tracker (#982)
+            assert re.fullmatch(r"https://wheelgap\.github\.io/tracker/p/[a-z0-9-]+/", pkg["tracker_url"])
+            assert any(s != "wheel" for s in pkg["results"].values())
         if "build_requires" in pkg:
             reqs = pkg["build_requires"]
             assert reqs is None or (isinstance(reqs, list) and all(isinstance(r, str) for r in reqs))
+        if "build_needs" in pkg:  # source targets only, each a list of needs
+            needs = pkg["build_needs"]
+            assert needs is None or (isinstance(needs, dict) and set(needs) <= set(pkg["rejected"]))
+            assert all(isinstance(n, str) for ns in (needs or {}).values() for n in ns)
+        if "no_compiled_files" in pkg:  # only next to build_needs, and only for a source build
+            assert "build_needs" in pkg and pkg["no_compiled_files"] in (True, False, None)
+            assert pkg["no_compiled_files"] is None or "source" in pkg["results"].values()
         if "conda_forge" in pkg:  # a hint for some of the targets in rejected, never an empty one
             assert pkg["conda_forge"]["builds"] and set(pkg["conda_forge"]["builds"]) <= set(pkg["rejected"])
             assert all(pkg["conda_forge"]["builds"].values())
+        if "piwheels" in pkg:  # a hint for some of the targets in rejected, never an empty one
+            assert set(pkg["piwheels"]) == {"name", "version", "wheels", "apt"}
+            assert all(isinstance(a, str) for a in pkg["piwheels"]["apt"])
+            assert pkg["piwheels"]["wheels"] and set(pkg["piwheels"]["wheels"]) <= set(pkg["rejected"])
+            assert all(pkg["piwheels"]["wheels"].values())
         for note in pkg.get("notes", []):
             assert set(note["targets"]) <= set(pkg.get("rejected", {})), "notes cover gap targets only"
         for label, result in pkg.get("build_lab", {}).items():  # source cells only, for the checked release
@@ -2262,6 +3235,55 @@ def _assert_matches_output_schema(data):
             assert set(pkg["suggest"]) <= set(pkg["rejected"]) and all(
                 isinstance(v, str) for v in pkg["suggest"].values()
             )
+        if "fix" in pkg:  # --fix: one entry per gap target, with the keys of its kind
+            gap_labels = {k for k, v in pkg["results"].items() if v in ("source", "missing")}
+            assert set(pkg["fix"]) <= gap_labels
+            keys = {
+                "upgrade": {
+                    "version",
+                    "prerelease",
+                    "exclude_newer",
+                    "how",
+                    "how_parts",
+                    "constraint",
+                    "edits",
+                    "gap_wheel",
+                },
+                "gap_wheel": {"wheel", "url", "sha256", "unofficial"},
+                "none": {"reason", "abi3_only", "build_packages"},
+            }
+            # A no-fix cell whose newer releases each drop a wheel says what the nearest one drops (#827).
+            by_reason = {
+                "loses_wheel": {"drops", "blocked"},
+                "uv_may_fork": {"drops", "blocked", "try", "try_in"},
+                "held_back": {"newer", "held_by"},
+                # A cell left out by the release's Requires-Python names the spec (#1077).
+                "python_excluded": {"requires_python"},
+            }
+            # A no-fix cell also says where the wheel stands upstream, when the tracker's feed does (#1030).
+            optional = {"none": {"upstream"}}
+            for entry in pkg["fix"].values():
+                expected = {"kind"} | keys[entry["kind"]] | by_reason.get(entry.get("reason"), set())
+                assert set(entry) - optional.get(entry["kind"], set()) == expected
+                if entry["kind"] == "upgrade":  # how in pieces, the code ones alternating with the prose
+                    assert "".join(p["text"] for p in entry["how_parts"]) == entry["how"]
+                    assert all(p["text"] for p in entry["how_parts"])
+                    for edit in entry["edits"] or []:  # each edit's text is named in how, as written
+                        assert all(f"{edit[k]}" in entry["how"] for k in ("from", "to"))
+                if (build := entry.get("build_packages")) is not None:  # --build-info, a Linux source cell
+                    assert set(build) == {"distro", "command", "packages", "needs", "distro_python"}
+                    assert pkg["results"][next(k for k, v in pkg["fix"].items() if v is entry)] == "source"
+        if "gap_wheel" in pkg:
+            assert set(pkg["gap_wheel"]) <= set(pkg.get("rejected", {}))
+            for label, wheel in pkg["gap_wheel"].items():
+                assert pkg["results"][label] in ("source", "missing")
+                assert {"wheel", "url", "sha256"} <= set(wheel) <= {"wheel", "url", "sha256", "install"}
+                assert wheel["sha256"] and wheel["wheel"].endswith(".whl")
+                assert wheel.get("install", "pip install --extra-index-url ").startswith(
+                    "pip install --extra-index-url "
+                )
+        if "pip_refuses" in pkg:  # files uv installs from a uv.lock and pip would refuse: never an empty object
+            assert pkg["pip_refuses"] and all(isinstance(why, str) and why for why in pkg["pip_refuses"].values())
         if "last_with_wheel" in pkg:  # an older release for gap targets no newer one has a wheel for
             assert "suggest" in pkg and not set(pkg["last_with_wheel"]) & set(pkg["suggest"])
             assert set(pkg["last_with_wheel"]) <= set(pkg["rejected"])
@@ -2269,7 +3291,11 @@ def _assert_matches_output_schema(data):
         assert set(item) == {"name", "reason"}
         assert isinstance(item["name"], str) and isinstance(item["reason"], str)
     summary = data["summary"]
-    assert set(summary) == {"packages", "with_gaps", "per_target"}
+    # complete: only with --dockerfile-inputs, and false exactly when dockerfile_warnings lists a line.
+    assert set(summary) - {"complete"} == {"packages", "with_gaps", "per_target"}
+    assert ("complete" in summary) == ("dockerfile_warnings" in data)
+    if "complete" in summary and data["dockerfile_warnings"]:
+        assert summary["complete"] is False  # also false when -p/-t stood in for an unread image
     distinct_names = {pkg["name"] for pkg in data["packages"]}
     assert len(distinct_names) <= summary["packages"] <= len(data["packages"])
     assert isinstance(summary["with_gaps"], int) and 0 <= summary["with_gaps"] <= summary["packages"]
@@ -2323,7 +3349,7 @@ def test_json_output_matches_schema(capsys, fixtures):
             assert all("rejected" in pkg and "via" in pkg and "notes" in pkg for pkg in data["packages"])
         else:
             assert all("notes" not in pkg for pkg in data["packages"])
-        assert not any("build_requires" in pkg for pkg in data["packages"])  # only with --build-info
+        assert not any("build_requires" in pkg or "build_needs" in pkg for pkg in data["packages"])  # --build-info
         if "winonly" in args:
             assert "winonly" in data["ignored"]
             assert all(pkg["name"] != "winonly" for pkg in data["packages"])
@@ -2344,6 +3370,8 @@ def test_json_build_info_matches_schema(capsys, tmp_path, fake_pypi, fake_files)
     data = json.loads(out)
     _assert_matches_output_schema(data)
     assert {p["name"]: p["build_requires"] for p in data["packages"]} == {"fastlib": None, "nowheels": ["maturin>=1"]}
+    needs = {p["name"]: p["build_needs"] for p in data["packages"]}
+    assert needs == {"fastlib": None, "nowheels": {"linux-x86_64": ["a Rust toolchain"]}}
 
 
 def test_json_build_lab_matches_schema(capsys, tmp_path, tracker):
@@ -2642,8 +3670,9 @@ def test_pyproject_extra_adds_optional_dependencies(capsys, fake_pypi, tmp_path,
     "text,flags,error",
     [
         (LIB_PYPROJECT, ["--extra", "docs"], "unknown extras: docs"),
-        (LIB_PYPROJECT, ["--group", "dev"], "don't apply to pyproject.toml"),
-        (LIB_PYPROJECT, ["--no-dev"], "don't apply to pyproject.toml"),
+        (LIB_PYPROJECT, ["--group", "dev"], "unknown groups: dev"),
+        (LIB_PYPROJECT, ["--group", "zeta", "--only-group", "alpha"], "unknown groups: alpha, zeta"),
+        (LIB_PYPROJECT, ["--no-dev"], "--no-dev doesn't apply to pyproject.toml"),
         ('[project]\nname = "x"\ndynamic = ["dependencies"]\n', [], "dependencies is dynamic"),
         (
             '[project]\nname = "x"\ndependencies = []\ndynamic = ["optional-dependencies"]\n',
@@ -2661,6 +3690,205 @@ def test_pyproject_input_errors_exit_2(capsys, fake_pypi, tmp_path, text, flags,
     assert fake_pypi == []  # nothing was looked up
 
 
+@pytest.mark.parametrize(
+    "flags,expected",
+    [
+        ([], {"ranged", "fastlib"}),
+        (["--group", "test"], {"ranged", "fastlib", "nowheels"}),
+        (["--only-group", "test"], {"nowheels"}),
+        (["--only-group", "test", "--group", "docs"], {"nowheels", "purewheel"}),
+        (["--group", "QA_Group"], {"ranged", "fastlib", "nowheels", "purewheel"}),
+        # A requirement on the project itself installs the project: its dependencies, plus any extra it names.
+        (["--only-group", "self"], {"ranged", "fastlib", "nowheels"}),
+        (["--only-group", "bare-self"], {"ranged", "fastlib"}),
+        (["--only-group", "via-alias"], {"nowheels", "purewheel"}),  # a non-normalized include-group name
+    ],
+)
+def test_pyproject_dependency_groups(capsys, fake_pypi, tmp_path, flags, expected):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        LIB_PYPROJECT + "\n[dependency-groups]\n"
+        'test = ["nowheels", "nowheels"]\ndocs = ["purewheel==3.1"]\n'
+        'qa-group = [{include-group = "test"}, {include-group = "docs"}]\n'
+        'self = ["MyLib[test]"]\nbare-self = ["mylib"]\nvia-alias = [{include-group = "QA_Group"}]\n',
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64", "--json", *flags)
+    assert code == 1
+    rows = json.loads(out)["packages"]
+    assert {row["name"] for row in rows} == expected
+    assert len(rows) == len(expected)
+    assert not any("mylib" in url.lower() for url in fake_pypi)
+
+
+GROUPS_ONLY_PYPROJECT = """\
+[dependency-groups]
+test = ["purewheel==3.1", {include-group = "shared"}]
+shared = ["fastlib==2.0.0"]
+"""
+
+
+@pytest.mark.parametrize("flag", ["--group", "--only-group"])
+def test_pyproject_groups_without_project(capsys, fake_pypi, tmp_path, flag):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(GROUPS_ONLY_PYPROJECT, encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64", "--json", flag, "test")
+    assert code == 0, err
+    assert {row["name"] for row in json.loads(out)["packages"]} == {"purewheel", "fastlib"}
+
+
+@pytest.mark.parametrize(
+    "text,flags,error",
+    [
+        (GROUPS_ONLY_PYPROJECT, [], "pick one with --group or --only-group: shared, test"),
+        ("[dependency-groups]\n", [], "no groups to select"),
+        (GROUPS_ONLY_PYPROJECT, ["--extra", "test"], "no [project] optional-dependencies"),
+        (GROUPS_ONLY_PYPROJECT, ["--all-extras"], "no [project] optional-dependencies"),
+        (GROUPS_ONLY_PYPROJECT, ["--only-group", "test", "--all-extras"], "no [project] optional-dependencies"),
+        ("[tool.wheelgap]\n", [], "no [project] table"),
+        ('project = "invalid"\n' + GROUPS_ONLY_PYPROJECT, ["--group", "test"], "no [project] table"),
+        (
+            '[tool.poetry.dependencies]\npython = "^3.10"\nnumpy = "*"\n' + GROUPS_ONLY_PYPROJECT,
+            ["--group", "test"],
+            "[tool.poetry.dependencies]",
+        ),
+    ],
+)
+def test_pyproject_groups_without_project_errors(capsys, fake_pypi, tmp_path, text, flags, error):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+    code, _, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64", *flags)
+    assert code == 2 and error in err
+    assert not fake_pypi
+
+
+def test_pyproject_groups_error_lists_only_valid_group_names(capsys, fake_pypi, tmp_path):
+    # The group names are text from the file: a line break and an escape code in a quoted key stay out of the error.
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[dependency-groups]\ntest = ["purewheel==3.1"]\n"a\\nrun this instead" = []\n"\\u001b[2J" = []\n',
+        encoding="utf-8",
+    )
+    code, _, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2 and "pick one with --group or --only-group: test" in err
+    assert "run this instead" not in err and err.rstrip("\n").isprintable()
+    assert not fake_pypi
+
+
+def test_pyproject_groups_error_without_a_valid_group_name(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[dependency-groups]\n"\\u001b[2J" = []\n', encoding="utf-8")
+    code, _, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2 and "no [project] table and no groups to select" in err
+    assert "\x1b" not in err and err.rstrip("\n").isprintable()
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize("flag", ["--group", "--only-group"])
+@pytest.mark.parametrize(
+    "text,beside",
+    [
+        (GROUPS_ONLY_PYPROJECT, "setup.py"),
+        (GROUPS_ONLY_PYPROJECT, "setup.cfg"),
+        (
+            '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+            + GROUPS_ONLY_PYPROJECT,
+            None,
+        ),
+        ('[tool.flit.metadata]\nmodule = "mypkg"\nrequires = ["numpy"]\n' + GROUPS_ONLY_PYPROJECT, None),
+        ('[tool.pdm]\ndependencies = ["numpy"]\n' + GROUPS_ONLY_PYPROJECT, None),
+    ],
+    ids=["setup-py", "setup-cfg", "build-system", "flit-metadata", "pdm-dependencies"],
+)
+def test_pyproject_groups_without_project_in_a_buildable_project_errors(
+    capsys, fake_pypi, tmp_path, text, beside, flag
+):
+    # The project's own dependencies live outside [project], so checking only the group would be a wrong answer.
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+    if beside:
+        (tmp_path / beside).write_text("", encoding="utf-8")
+    code, _, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64", flag, "test")
+    assert code == 2 and "no [project] table" in err and "setup.py/setup.cfg" in err
+    assert not fake_pypi
+
+
+@pytest.mark.parametrize(
+    "groups,flags,error",
+    [
+        ('test = [{include-group = "other"}]\nother = [{include-group = "test"}]', [], "cycle"),
+        ('test = [{include-group = "absent"}]', [], "dependency group 'test' includes unknown group 'absent'"),
+        ('test = [{include-group = "test"}]', [], "cycle"),
+        ('test = ["-e ."]', [], "can't parse requirement '-e .'"),
+        ("test = [42]", [], "entry"),
+        ("test = [{include-group = 42}]", [], "entry"),
+        ('test = [{include-group = "other", unexpected = true}]', [], "entry"),
+        ('test = "nowheels"', [], "list"),
+        ("test = []\nTest = []", [], "once normalized"),
+        ("test = []", ["--only-group", "test", "--extra", "test"], "cannot be combined"),
+    ],
+)
+def test_pyproject_dependency_group_errors(capsys, fake_pypi, tmp_path, groups, flags, error):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(LIB_PYPROJECT + "\n[dependency-groups]\n" + groups, encoding="utf-8")
+    code, _, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64", "--group", "test", *flags)
+    assert code == 2 and error in err
+    assert not fake_pypi
+
+
+def test_pyproject_dependency_groups_are_validated_only_when_selected(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        LIB_PYPROJECT + "\n[dependency-groups]\n"
+        'test = ["nowheels"]\nbroken = [42]\nnotalist = "x"\nloop = [{include-group = "loop"}]\n'
+        'missing = [{include-group = "absent"}]\nunparsable = ["-e ."]\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64", "--json", "--group", "test")
+    assert code == 1, err
+    assert {row["name"] for row in json.loads(out)["packages"]} == {"ranged", "fastlib", "nowheels"}
+
+
+def test_pyproject_dependency_group_marker_is_checked_per_target(capsys, fake_pypi, tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\nname = "mylib"\ndependencies = []\n[dependency-groups]\n'
+        'win = ["winonly; sys_platform == \'win32\'", "purewheel==3.1"]\n',
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(path), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--json", "--group", "win")
+    assert code == 0
+    rows = {row["name"]: row for row in json.loads(out)["packages"]}
+    assert rows["winonly"]["results"] == {"linux-x86_64": "n/a", "win-amd64": "wheel"}
+    assert rows["purewheel"]["results"] == {"linux-x86_64": "wheel", "win-amd64": "wheel"}
+
+
+def test_pyproject_and_uv_lock_take_the_same_group(capsys, fake_pypi, fixtures, tmp_path):
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "locked").mkdir()
+    shutil.copy(fixtures / "uvselect" / "uv.lock", tmp_path / "locked")
+    path = tmp_path / "lib" / "pyproject.toml"
+    path.write_text(
+        LIB_PYPROJECT + '\n[dependency-groups]\ndocs = ["purewheel==3.1"]\ntest = ["nowheels"]\n', encoding="utf-8"
+    )
+    lock = tmp_path / "locked" / "uv.lock"
+    code, out, err = run(capsys, str(path), str(lock), "-p", "3.13", "-t", "linux-x86_64", "--json", "--group", "docs")
+    assert code == 1, err
+    names = {row["name"] for row in json.loads(out)["packages"]}
+    assert {"ranged", "fastlib", "purewheel", "common", "docstool"} <= names
+    assert not names & {"nowheels", "gpu"}  # neither the pyproject.toml's test group nor the lock's gpu extra
+
+
+@pytest.mark.usefixtures("index")
+@pytest.mark.parametrize("project", ['[project]\nname = "mylib"\n', ""], ids=["with-project", "groups-only"])
+def test_pyproject_dependency_group_resolves_tree(capsys, tmp_path, project):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(project + '[dependency-groups]\ntest = ["app"]\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "--group", "test", "--deps", "-p", "3.14", "-t", "win-arm64", "--json")
+    assert code == 1, err
+    assert {row["name"] for row in json.loads(out)["packages"]} == {"app", "lib", "crypt", "winonly"}
+
+
 def test_pyproject_self_reference_in_dependencies_is_not_looked_up(capsys, fake_pypi, tmp_path):
     path = tmp_path / "pyproject.toml"
     path.write_text(LIB_PYPROJECT.replace('"fastlib==2.0.0", ', '"fastlib==2.0.0", "MyLib[test]", '), encoding="utf-8")
@@ -2671,12 +3899,29 @@ def test_pyproject_self_reference_in_dependencies_is_not_looked_up(capsys, fake_
     assert not any("mylib" in url.lower() for url in fake_pypi)
 
 
-def test_directory_without_lockfile_suggests_pyproject(capsys, fake_pypi, tmp_path):
+def test_directory_without_lockfile_checks_pyproject(capsys, fake_pypi, tmp_path):
     (tmp_path / "pyproject.toml").write_text(LIB_PYPROJECT, encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 1  # as `wheelgap DIR/pyproject.toml` (tests/test_directory.py has the rest)
+    assert {row["name"] for row in json.loads(out)["packages"]} == {"ranged", "fastlib"}
+    assert f"so {tmp_path / 'pyproject.toml'} was checked" in err
+
+
+def test_directory_with_groups_only_pyproject_suggests_group(capsys, fake_pypi, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(GROUPS_ONLY_PYPROJECT, encoding="utf-8")
     code, _, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64")
     assert code == 2
     assert "no lockfile found" in err
-    assert f"wheelgap {tmp_path / 'pyproject.toml'}" in err
+    assert f"wheelgap {tmp_path / 'pyproject.toml'} --group NAME` (groups: shared, test)." in err
+    assert not fake_pypi
+
+
+def test_directory_with_groups_only_pyproject_in_a_buildable_project_has_no_group_hint(capsys, fake_pypi, tmp_path):
+    (tmp_path / "pyproject.toml").write_text(GROUPS_ONLY_PYPROJECT, encoding="utf-8")
+    (tmp_path / "setup.py").write_text("", encoding="utf-8")
+    code, _, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2
+    assert "no lockfile found" in err and "--group" not in err
 
 
 # --github-annotations
@@ -2738,14 +3983,160 @@ def test_github_annotations_requirements(capsys, fake_pypi, tmp_path, monkeypatc
         "nowheels 0.9 builds from source on linux-x86_64.",
         "::error file=requirements.txt,line=6,title=nowheels 0.9%3A builds from source::"
         "nowheels 0.9 builds from source on win-amd64.",
-        *[  # one per line: requirements.txt line 7 and more/extra.txt line 3
-            "::error file=requirements.txt,title=ranged 1.9%3A builds from source::"
-            "ranged 1.9 builds from source on linux-x86_64, win-amd64."
-        ]
-        * 2,
+        # requirements.txt line 7 and more/extra.txt line 3 are one package, as pip installs one ranged 1.9 for both
+        "::error file=requirements.txt,title=ranged 1.9%3A builds from source::"
+        "ranged 1.9 builds from source on linux-x86_64, win-amd64.",
         "::error file=more/extra.txt,line=2,title=winonly 311%3A can't install::"
         "winonly 311 can't install on linux-x86_64.",
     ]
+
+
+def test_github_annotations_symlinked_requirements_file(capsys, fake_pypi, tmp_path, monkeypatch):
+    # The requirements file is a link into real/, and both folders have a base.txt: the annotation for the
+    # package pip reads (nowheels, from link/base.txt) is on link/base.txt, not real/base.txt (#604). The linked
+    # file's own line is on the file the link points to: git keeps link/reqs.txt as a link, so it has no line 2.
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").mkdir()
+    (tmp_path / "real" / "reqs.txt").write_text("-r base.txt\nranged==1.9\n", encoding="utf-8")
+    (tmp_path / "real" / "base.txt").write_text("psycopg2==2.9.11\n", encoding="utf-8")
+    (tmp_path / "link" / "base.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    try:
+        # A Path, so that Windows gets backslashes: a link written with forward slashes can't be opened there.
+        (tmp_path / "link" / "reqs.txt").symlink_to(Path("../real/reqs.txt"))
+    except OSError:
+        pytest.skip("symlinks aren't available here")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    code, out, _ = run(
+        capsys, str(tmp_path / "link" / "reqs.txt"), "-p", "3.13", "-t", "linux-x86_64", "--github-annotations"
+    )
+    assert code == 1
+    assert annotation_lines(out) == [
+        "::error file=link/base.txt,line=1,title=nowheels 0.9%3A builds from source::"
+        "nowheels 0.9 builds from source on linux-x86_64.",
+        "::error file=real/reqs.txt,line=2,title=ranged 1.9%3A builds from source::"
+        "ranged 1.9 builds from source on linux-x86_64.",
+    ]
+
+
+def test_github_annotations_deps_keeps_a_direct_requirements_line(index, capsys, tmp_path, monkeypatch):  # noqa: F811
+    # --deps checks the resolved tree, but a direct requirement's gap is still on its own line (#432).
+    # app pulls in more than the file names (and crypt again, through lib[crypto]): crypt is still its own line's.
+    (tmp_path / "requirements.txt").write_text("crypt==1.0\napp==1.0\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    code, out, _ = run(
+        capsys,
+        str(tmp_path / "requirements.txt"),
+        "--deps",
+        "-p",
+        "3.14",
+        "-t",
+        "win-arm64",
+        "--github-annotations",
+    )
+    assert code == 1
+    assert (
+        "::error file=requirements.txt,line=1,title=crypt 1.0%3A builds from source::"
+        "crypt 1.0 builds from source on win-arm64."
+    ) in annotation_lines(out)
+
+
+def test_github_annotations_deps_a_marked_requirement_keeps_its_line(index, capsys, tmp_path, monkeypatch):  # noqa: F811
+    (tmp_path / "requirements.txt").write_text('crypt==1.0; sys_platform == "win32"\napp==1.0\n', encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    _, out, _ = run(
+        capsys, str(tmp_path / "requirements.txt"), "--deps", "-p", "3.14", "-t", "win-arm64", "--github-annotations"
+    )
+    (line,) = [ln for ln in annotation_lines(out) if "title=crypt" in ln]
+    assert line.startswith("::error file=requirements.txt,line=1,")
+
+
+def test_github_annotations_deps_direct_on_one_python_pulled_in_on_another(index, capsys, tmp_path, monkeypatch):  # noqa: F811
+    # crypt is the file's own requirement on 3.14 but comes through parenta on 3.13: neither line is right for
+    # both, so the annotation names the file only, and says the via applies to some targets.
+    (tmp_path / "requirements.txt").write_text('crypt==1.0; python_version >= "3.14"\nparenta==1.0\n', encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    _, out, _ = run(
+        capsys,
+        str(tmp_path / "requirements.txt"),
+        "--deps",
+        "-p",
+        "3.13",
+        "-p",
+        "3.14",
+        "-t",
+        "win-arm64",
+        "--github-annotations",
+    )
+    (line,) = [ln for ln in annotation_lines(out) if "title=crypt" in ln]
+    assert line.startswith("::error file=requirements.txt,title=crypt 1.0%3A builds from source::")
+    assert "(via parenta on some targets)." in line
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # crypt's own line is Linux-only: on Windows parenta and parentb pull it in, so that line is the wrong one.
+        'crypt==1.0; sys_platform == "linux"\nparenta==1.0\nparentb==1.0\n',
+        # One puller, but on two lines: neither is certain, and crypt's Linux-only line is still the wrong one.
+        'crypt==1.0; sys_platform == "linux"\n'
+        'parenta==1.0; python_version >= "3"\nparenta==1.0; python_version < "3"\n',
+    ],
+)
+def test_github_annotations_deps_never_uses_a_line_that_isnt_where_it_comes_from(
+    index,  # noqa: F811  (the index fixture)
+    capsys,
+    tmp_path,
+    monkeypatch,
+    text,
+):
+    (tmp_path / "requirements.txt").write_text(text, encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    _, out, _ = run(
+        capsys, str(tmp_path / "requirements.txt"), "--deps", "-p", "3.14", "-t", "win-arm64", "--github-annotations"
+    )
+    (line,) = [ln for ln in annotation_lines(out) if "title=crypt" in ln]
+    assert line.startswith("::error file=requirements.txt,title=crypt 1.0%3A builds from source::")
+
+
+def test_github_annotations_deps_a_transitive_gap_names_its_requirement(index, capsys, tmp_path, monkeypatch):  # noqa: F811
+    # crypt is pulled in by parenta alone: the annotation sits on parenta's line and says via whom (#432).
+    (tmp_path / "requirements.txt").write_text("parenta==1.0\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    code, out, _ = run(
+        capsys,
+        str(tmp_path / "requirements.txt"),
+        "--deps",
+        "-p",
+        "3.14",
+        "-t",
+        "win-arm64",
+        "--github-annotations",
+    )
+    assert code == 1
+    assert annotation_lines(out) == [
+        "::error file=requirements.txt,line=1,title=crypt 1.0%3A builds from source::"
+        "crypt 1.0 builds from source on win-arm64 (via parenta)."
+    ]
+
+
+def test_github_annotations_deps_two_pullers_stay_file_only(index, capsys, tmp_path, monkeypatch):  # noqa: F811
+    # parenta and parentb both pull crypt in: no line is safe, so the file alone carries both names (#432).
+    (tmp_path / "requirements.txt").write_text("parenta==1.0\nparentb==1.0\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    code, out, _ = run(
+        capsys,
+        str(tmp_path / "requirements.txt"),
+        "--deps",
+        "-p",
+        "3.14",
+        "-t",
+        "win-arm64",
+        "--github-annotations",
+    )
+    assert code == 1
+    (line,) = annotation_lines(out)
+    assert line.startswith("::error file=requirements.txt,title=crypt 1.0%3A builds from source::")
+    assert "builds from source on win-arm64 (via parenta, parentb)." in line
 
 
 @pytest.mark.parametrize(
@@ -2833,6 +4224,124 @@ def test_github_annotations_fail_on_missing_mixes_levels(capsys, fake_pypi, fixt
         ("::warning", "nativeext"),
         ("::warning", "puresdist"),
     ]
+
+
+@pytest.fixture
+def dockerfile_provenance_inputs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    Path("Dockerfile").write_text(
+        "FROM --platform=linux/amd64 python:3.13-slim\n"
+        "WORKDIR /app\n"
+        "COPY requirements.txt second.txt ./\n"
+        "RUN pip install -r requirements.txt\n"
+        "RUN pip install -r second.txt\n",
+        encoding="utf-8",
+    )
+    Path("requirements.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    Path("second.txt").write_text("psycopg2==2.9.11\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("flags", [(), ("--markdown",)])
+def test_dockerfile_input_provenance_in_report_headers(capsys, fake_pypi, dockerfile_provenance_inputs, flags):
+    code, out, err = run(capsys, "--dockerfile", "Dockerfile", "--dockerfile-inputs", *flags)
+    assert code == 1
+    assert "requirements.txt (Dockerfile:4)" in out
+    assert "second.txt (Dockerfile:5)" in out
+    assert "Dockerfile:4: RUN pip install -r reads requirements.txt" in err
+    assert "Dockerfile:5: RUN pip install -r reads second.txt" in err
+
+
+def test_dockerfile_input_provenance_in_json_and_annotations(capsys, fake_pypi, dockerfile_provenance_inputs):
+    code, out, err = run(capsys, "--dockerfile", "Dockerfile", "--dockerfile-inputs", "--json", "--github-annotations")
+    assert code == 1
+    report = json.loads(out)
+    _assert_matches_output_schema(report)
+    assert report["sources"] == ["requirements.txt", "second.txt"]
+    assert report["dockerfile_inputs"] == [
+        {"dockerfile": "Dockerfile", "line": 4, "file": "requirements.txt", "constraints": [], "includes": []},
+        {"dockerfile": "Dockerfile", "line": 5, "file": "second.txt", "constraints": [], "includes": []},
+    ]
+    assert "::error file=requirements.txt,line=1," in err
+    assert "nowheels 0.9 builds from source on linux-x86_64 (installed by Dockerfile:4)." in err
+    assert "::error file=second.txt,line=1," in err
+    assert "psycopg2 2.9.11 builds from source on linux-x86_64 (installed by Dockerfile:5)." in err
+
+
+def test_dockerfile_input_provenance_names_the_line_a_continued_run_starts_on(capsys, fake_pypi, tmp_path, monkeypatch):
+    # Docker numbers an instruction by the line it starts on; the -r here is three lines further down, and the
+    # Dockerfile sits in a folder of its own, with the build context given.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    Path("docker").mkdir()
+    Path("docker/Dockerfile").write_text(
+        "FROM --platform=linux/amd64 python:3.13-slim\n"
+        "WORKDIR /app\n"
+        "COPY requirements.txt ./\n"
+        "RUN apt-get update \\\n"
+        "    && apt-get install -y gcc\n"
+        "RUN pip install \\\n"
+        "    # the pinned set\n"
+        "    --no-cache-dir \\\n"
+        "    -r requirements.txt\n",
+        encoding="utf-8",
+    )
+    Path("requirements.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    args = ["--dockerfile", "docker/Dockerfile", "--dockerfile-inputs", "--dockerfile-context", "."]
+    code, out, err = run(capsys, *args)
+    assert code == 1 and " · requirements.txt (docker/Dockerfile:6) · 1 package · Python 3.13\n" in out
+    assert "docker/Dockerfile:6: RUN pip install -r reads requirements.txt" in err
+    code, out, err = run(capsys, *args, "--json", "--github-annotations")
+    report = json.loads(out)
+    _assert_matches_output_schema(report)
+    assert report["sources"] == ["requirements.txt"]
+    assert report["dockerfile_inputs"] == [
+        {"dockerfile": "docker/Dockerfile", "line": 6, "file": "requirements.txt", "constraints": [], "includes": []}
+    ]
+    assert "::error file=requirements.txt,line=1," in err
+    assert "nowheels 0.9 builds from source on linux-x86_64 (installed by docker/Dockerfile:6)." in err
+
+
+def test_dockerfile_inputs_file_is_relative_to_the_build_context(capsys, fake_pypi, tmp_path, monkeypatch):
+    # The Dockerfile's folder is the build context, given or not, and absolute or not: `file` is the same.
+    monkeypatch.chdir(tmp_path)
+    Path("docker/reqs").mkdir(parents=True)
+    Path("docker/Dockerfile").write_text(
+        "FROM --platform=linux/amd64 python:3.13-slim\nWORKDIR /app\nCOPY reqs/base.txt ./\n"
+        "RUN pip install -r base.txt\n",
+        encoding="utf-8",
+    )
+    Path("docker/reqs/base.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    for context in ([], ["--dockerfile-context", str(tmp_path / "docker")]):
+        _, out, _ = run(capsys, "--dockerfile", "docker/Dockerfile", "--dockerfile-inputs", "--json", *context)
+        report = json.loads(out)
+        _assert_matches_output_schema(report)
+        assert report["dockerfile_inputs"] == [
+            {"dockerfile": "docker/Dockerfile", "line": 4, "file": "reqs/base.txt", "constraints": [], "includes": []}
+        ]
+
+
+def test_no_dockerfile_inputs_key_without_the_flag(capsys, fake_pypi, dockerfile_provenance_inputs):
+    _, out, err = run(capsys, "requirements.txt", "--dockerfile", "Dockerfile", "--json", "--github-annotations")
+    assert "dockerfile_inputs" not in json.loads(out) and "installed by" not in err
+
+
+@pytest.mark.parametrize("flags", [(), ("--markdown",), ("--json",), ("--github-annotations",)])
+def test_plain_dockerfile_run_has_no_install_provenance(capsys, fake_pypi, dockerfile_provenance_inputs, flags):
+    plain = run(capsys, "requirements.txt", "-p", "3.13", "-t", "linux-x86_64", *flags)
+    code, out, err = run(capsys, "requirements.txt", "--dockerfile", "Dockerfile", *flags)
+    if flags == ("--json",):  # the stage read is the only key --dockerfile adds: null, the last one (#888)
+
+        def without_axes(report: str) -> str:
+            # targets_from names where each axis came from, so it differs by design: -p and -t there, the image here.
+            data = json.loads(report)
+            assert data.pop("dockerfile_stage", None) is None
+            data.pop("targets_from")
+            return json.dumps(data, indent=2) + "\n"
+
+        plain = (plain[0], without_axes(plain[1]), plain[2])
+        out = without_axes(out)
+    assert (code, out, err) == plain
 
 
 def test_github_annotations_advisory_targets_are_warnings(capsys, fake_pypi, fixtures, monkeypatch):
@@ -3091,18 +4600,149 @@ def test_github_annotations_requirements_other_line_breaks(capsys, fake_pypi, tm
 def test_github_annotations_requirements_lines(capsys, fake_pypi, tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
     req = tmp_path / "requirements.txt"
-    # Options, editables, paths and URLs aren't requirements with a line; an include cycle is read once.
+    # Options, editables, paths and URLs aren't requirements with a line.
     req.write_text(
         "--index-url https://pypi.org/simple\n-e ./editable\n./local\n"
         "git+https://example.invalid/x.git#egg=gitpkg\nnamed @ https://example.invalid/named-1.0.tar.gz\n"
         "-r other.txt\nnowheels==0.9\n",
         encoding="utf-8",
     )
-    (tmp_path / "other.txt").write_text("-r requirements.txt\npurewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "other.txt").write_text("purewheel==3.1\n", encoding="utf-8")
     assert annotate(capsys, tmp_path, str(req)) == ["::error file=requirements.txt,line=7,"]
     # A continued requirement is on the first line with something on it.
     req.write_text("purewheel==3.1\n\\\n\\\nnowheels==0.9\n", encoding="utf-8")
     assert annotate(capsys, tmp_path, str(req)) == ["::error file=requirements.txt,line=4,"]
+
+
+def test_github_annotations_requirement_with_options_keeps_its_line(capsys, fake_pypi, tmp_path, monkeypatch):
+    # The requirement ends where the parser ends it, before its options, so the line still matches.
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    req = tmp_path / "requirements.txt"
+    for line in ("nowheels==0.9 -f https://example.invalid/w.html", "nowheels==0.9 --no-binary nowheels"):
+        req.write_text(f"purewheel==3.1\n{line}\n", encoding="utf-8")
+        assert annotate(capsys, tmp_path, str(req)) == ["::error file=requirements.txt,line=2,"]
+
+
+def test_github_annotations_requirements_include_after_options(capsys, fake_pypi, tmp_path, monkeypatch):
+    # The scan follows a -r where the parser does (after other options, or a quoted path), so lines still match.
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    req = tmp_path / "requirements.txt"
+    (tmp_path / "dir with space").mkdir()
+    (tmp_path / "dir with space" / "other.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    for line in ('--pre -r "dir with space/other.txt"', '-r "dir with space/other.txt" -r gone.txt'):
+        req.write_text(f"{line}\nnowheels==0.9\n", encoding="utf-8")
+        assert annotate(capsys, tmp_path, str(req)) == ["::error file=requirements.txt,line=2,"]
+
+
+@pytest.mark.parametrize("include", ["-c cons.txt", '--pre --constraint="cons.txt"'])
+def test_github_annotations_requirements_inside_constraints(tmp_path, include):
+    from wheelgap.github import Locator
+    from wheelgap.sources import load_file
+
+    # Both the top-level and nested requirement keep their locations (#614).
+    req = tmp_path / "a.txt"
+    req.write_text(f"requests==2.32.5\n{include}\n", encoding="utf-8")
+    (tmp_path / "cons.txt").write_text("-r extra.txt\n", encoding="utf-8")
+    extra = tmp_path / "extra.txt"
+    extra.write_text("nowheels==0.9\n", encoding="utf-8")
+    source = load_file(req)
+    locator = Locator([source])
+    assert [(p.name, locator.locate(p)) for p in source.packages] == [
+        ("requests", (req, 1)),
+        ("nowheels", (extra, 1)),
+    ]
+
+
+def test_github_annotations_requirements_nested_constraints(capsys, fake_pypi, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    req = tmp_path / "a.txt"
+    req.write_text("ranged==1.9\n-c sub/cons.txt\n", encoding="utf-8")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "cons.txt").write_text("purewheel==3.1\n-r extra.txt\n", encoding="utf-8")
+    (sub / "extra.txt").write_text("-c deep.txt\nnowheels==0.9\n", encoding="utf-8")
+    (sub / "deep.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    # -c -> -r -> -c: only requirement lines get annotations, never the constraints themselves.
+    assert annotate(capsys, tmp_path, str(req)) == [
+        "::error file=sub/extra.txt,line=2,",
+        "::error file=a.txt,line=1,",
+    ]
+
+
+@pytest.mark.parametrize("includes", ["-c shared.txt\n-r shared.txt\n", "-r shared.txt\n-c shared.txt\n"])
+def test_github_annotations_requirements_both_roles(capsys, fake_pypi, tmp_path, monkeypatch, includes):
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    req = tmp_path / "a.txt"
+    req.write_text(includes + "-r extra.txt\n", encoding="utf-8")
+    (tmp_path / "shared.txt").write_text("-r extra.txt\nranged==1.9\n", encoding="utf-8")
+    (tmp_path / "extra.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    # Reading a file as constraints mustn't hide its own requirements when reached through -r.
+    # The requirement shared by all paths is still read only once.
+    assert annotate(capsys, tmp_path, str(req)) == [
+        "::error file=extra.txt,line=1,",
+        "::error file=shared.txt,line=2,",
+    ]
+
+
+def test_github_annotations_deps_inside_constraints(index, capsys, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    req = tmp_path / "a.txt"
+    req.write_text("-c cons.txt\napp==1.0\n", encoding="utf-8")
+    (tmp_path / "cons.txt").write_text("-r extra.txt\n", encoding="utf-8")
+    (tmp_path / "extra.txt").write_text("crypt==1.0\n", encoding="utf-8")
+    code, out, _ = run(capsys, str(req), "--deps", "-p", "3.14", "-t", "win-arm64", "--github-annotations")
+    assert code == 1
+    (line,) = [line for line in annotation_lines(out) if "title=crypt" in line]
+    assert line.startswith("::error file=extra.txt,line=1,")
+
+
+@pytest.mark.parametrize("target", ["https://example.invalid/cons.txt", "${CONSTRAINTS}"])
+def test_requirements_unread_constraints_are_refused(capsys, fake_pypi, tmp_path, target):
+    req = tmp_path / "a.txt"
+    req.write_text(f"-c {target}\nnumpy\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2 and out == ""
+    assert f"a.txt:1: -c {target.replace('/cons.txt', '/…')}: pip reads a constraints file" in err
+    assert fake_pypi == []  # nothing is checked at its newest release
+
+
+@pytest.mark.parametrize("lines", [None, ["purewheel==3.1", "nowheels==0.9"]])
+def test_github_annotations_requirements_constraints_cross_check(capsys, fake_pypi, tmp_path, monkeypatch, lines):
+    from wheelgap import github
+
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    req = tmp_path / "a.txt"
+    req.write_text("ranged==1.9\n-c cons.txt\n", encoding="utf-8")
+    (tmp_path / "cons.txt").write_text("-r extra.txt\n", encoding="utf-8")
+    (tmp_path / "extra.txt").write_text("nowheels==0.9\n", encoding="utf-8")
+    read = github._lines
+    monkeypatch.setattr(github, "_lines", lambda path: lines if path.name == "extra.txt" else read(path))
+    # If a nested file disappears or changes between parsing and locating, neither package gets a line.
+    assert annotate(capsys, tmp_path, str(req)) == ["::error file=a.txt,", "::error file=a.txt,"]
+
+
+def test_github_annotations_symlinked_requirements_inside_constraints(capsys, fake_pypi, tmp_path, monkeypatch):
+    # The requirements file is a link into real/, and both folders have a cons.txt and an extra.txt. pip reads
+    # the -c from the link's folder (#604) and the -r inside it as requirements (#614): nowheels is on
+    # link/extra.txt, not real/extra.txt, and the constraints file's own ranged line gives no annotation. The
+    # linked file's own line is on the file the link points to, which is the one git has lines for.
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").mkdir()
+    (tmp_path / "real" / "reqs.txt").write_text("-c cons.txt\nranged==1.9\n", encoding="utf-8")
+    (tmp_path / "real" / "cons.txt").write_text("-r extra.txt\n", encoding="utf-8")
+    (tmp_path / "real" / "extra.txt").write_text("psycopg2==2.9.11\n", encoding="utf-8")
+    (tmp_path / "link" / "cons.txt").write_text("ranged==1.9\n-r extra.txt\n", encoding="utf-8")
+    (tmp_path / "link" / "extra.txt").write_text("# read through link/cons.txt\nnowheels==0.9\n", encoding="utf-8")
+    try:
+        # A Path, so that Windows gets backslashes: a link written with forward slashes can't be opened there.
+        (tmp_path / "link" / "reqs.txt").symlink_to(Path("../real/reqs.txt"))
+    except OSError:
+        pytest.skip("symlinks aren't available here")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    assert annotate(capsys, tmp_path, str(tmp_path / "link" / "reqs.txt")) == [
+        "::error file=link/extra.txt,line=2,",
+        "::error file=real/reqs.txt,line=2,",
+    ]
 
 
 def test_github_annotations_requirements_cross_check(capsys, fake_pypi, tmp_path, monkeypatch):
@@ -3115,15 +4755,58 @@ def test_github_annotations_requirements_cross_check(capsys, fake_pypi, tmp_path
     req.write_text("nowheels==0.9\n", encoding="utf-8")
     scan = github.requirement_lines
 
-    def changed(path, seen=None):
+    def changed(path, seen=None, constraint_paths=()):
         req.write_text("purewheel==3.1\nnowheels==0.9\n", encoding="utf-8")
-        return scan(path, seen)
+        return scan(path, seen, constraint_paths)
 
     monkeypatch.setattr(github, "requirement_lines", changed)
     assert annotate(capsys, tmp_path, str(req)) == ["::error file=requirements.txt,"]
     # An include the scan can't read gives no lines at all.
     req.write_text("-r gone.txt\n", encoding="utf-8")
     assert scan(req) is None
+
+
+def test_github_annotations_keep_lines_when_included_file_is_reached_via_symlink_in_another_folder(
+    capsys, fake_pypi, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    (tmp_path / "shared.txt").write_text("-r more.txt\npurewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "more.txt").write_text("unpinned==4.2\n", encoding="utf-8")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "more.txt").write_text("fastlib==2.0.0\n", encoding="utf-8")
+    try:
+        # A Path, so Windows gets ..\shared.txt: a / in a relative link target dangles there.
+        (sub / "link.txt").symlink_to(Path("../shared.txt"))
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform/user")
+    req = tmp_path / "requirements.txt"
+    req.write_text("-r shared.txt\n-r sub/link.txt\nnowheels==0.9\n", encoding="utf-8")
+
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "musl-aarch64", "--github-annotations")
+    assert code == 1, err
+    lines = annotation_lines(out)
+    assert any(line.startswith("::error file=requirements.txt,line=3,title=nowheels 0.9") for line in lines)
+    assert any(line.startswith("::error file=sub/more.txt,line=1,title=fastlib 2.0.0") for line in lines)
+
+
+def test_github_annotations_keep_lines_for_repeated_include_and_handle_cycles(capsys, fake_pypi, tmp_path, monkeypatch):
+    from wheelgap import github
+
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    (tmp_path / "shared.txt").write_text("fastlib==2.0.0\n", encoding="utf-8")
+    req = tmp_path / "requirements.txt"
+    req.write_text("-r shared.txt\n-r shared.txt\nnowheels==0.9\n", encoding="utf-8")
+
+    _, out, _ = run(capsys, str(req), "-p", "3.13", "-t", "musl-aarch64", "--github-annotations")
+    lines = annotation_lines(out)
+    assert any(line.startswith("::error file=requirements.txt,line=3,title=nowheels 0.9") for line in lines)
+    assert any(line.startswith("::error file=shared.txt,line=1,title=fastlib 2.0.0") for line in lines)
+
+    # An include cycle must return None rather than hang.
+    (tmp_path / "a.txt").write_text("-r b.txt\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("-r a.txt\n", encoding="utf-8")
+    assert github.requirement_lines(tmp_path / "a.txt") is None
 
 
 def test_github_annotations_messages(capsys, fake_pypi, fixtures, tmp_path, monkeypatch):
@@ -3555,7 +5238,7 @@ def test_range_split_one_clean_one_gap_counts_as_one_package(capsys, fake_pypi, 
     assert code == 0
     assert "The 1 package has a wheel for every one of 2 targets, apart from 1 ignored gap." in out
 
-    # Two distinct requirements entries for the same package name still count separately (2), unlike a split range (1).
+    # Two requirements for one name under different markers are one package too, though each keeps its row.
     req = tmp_path / "requirements.txt"
     req.write_text(
         "splitgap==1.0; python_version < '3.10'\nsplitgap==2.0; python_version >= '3.10'\n", encoding="utf-8"
@@ -3564,7 +5247,7 @@ def test_range_split_one_clean_one_gap_counts_as_one_package(capsys, fake_pypi, 
     assert code == 1
     data = json.loads(out)
     assert len(data["packages"]) == 2
-    assert data["summary"]["packages"] == 2
+    assert data["summary"]["packages"] == 1
     assert data["summary"]["with_gaps"] == 1
 
 
@@ -3651,3 +5334,1843 @@ def test_uv_build_policy_changes_cli_status_and_explanation(
     output = capsys.readouterr().out
     assert policy_label in output
     assert fake_pypi == []
+
+
+BAD_UTF8_LOCK = (
+    'version = 1\n[manifest]\nrequirements = [{ name = "fastlib" }]\n'
+    '[[package]]\nname = "fastlib"\nversion = "2.0.0"\n'
+    'source = { registry = "https://pypi.org/simple" }\n'
+    'wheels = [{ url = "https://files.example/fastlib-2.0.0-cp313-cp313-manylinux_2_17_x86_64.whl" }]\n'
+)
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_pyproject_beside_the_lock_that_isnt_utf8_is_an_input_error(capsys, fake_pypi, tmp_path, as_json):
+    (tmp_path / "uv.lock").write_text(BAD_UTF8_LOCK, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_bytes("[tool.wheelgap]\n# café\n".encode("latin-1"))
+    args = [str(tmp_path), "-p", "3.13", "-t", "linux-x86_64"]
+    if as_json:
+        args.append("--json")
+    code, out, err = run(capsys, *args)
+    assert code == 2
+    assert "pyproject.toml" in err
+    assert "isn't UTF-8" in err
+    assert "Traceback" not in err
+    assert fake_pypi == []
+    if as_json:
+        error = json.loads(out)["error"]
+        assert error["type"] == "SourceError"
+        assert "pyproject.toml" in error["message"] and "isn't UTF-8" in error["message"]
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_uv_toml_beside_the_lock_that_isnt_utf8_is_an_input_error(capsys, fake_pypi, tmp_path, as_json):
+    (tmp_path / "uv.lock").write_text(BAD_UTF8_LOCK, encoding="utf-8")
+    (tmp_path / "uv.toml").write_bytes("no-build = true\n# café\n".encode("latin-1"))
+    args = [str(tmp_path), "-p", "3.13", "-t", "linux-x86_64"]
+    if as_json:
+        args.append("--json")
+    code, out, err = run(capsys, *args)
+    assert code == 2
+    assert "uv.toml" in err
+    assert "isn't UTF-8" in err
+    assert "Traceback" not in err
+    assert fake_pypi == []
+    if as_json:
+        error = json.loads(out)["error"]
+        assert error["type"] == "SourceError"
+        assert "uv.toml" in error["message"] and "isn't UTF-8" in error["message"]
+
+
+def test_a_pyproject_with_a_bom_is_read(tmp_path, capsys, fake_pypi):
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\n[manifest]\nrequirements = [{ name = "fastlib" }, { name = "puresdist" }]\n'
+        '[[package]]\nname = "fastlib"\nversion = "2.0.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://files.example/fastlib-2.0.0-cp313-cp313-manylinux_2_17_x86_64.whl" }]\n'
+        'sdist = { url = "https://files.example/fastlib-2.0.0.tar.gz" }\n'
+        '[[package]]\nname = "puresdist"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/puresdist-1.0.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    # No -p or -t: the Python comes from [tool.wheelgap] and the targets from [tool.uv] required-environments,
+    # so all three readers of this pyproject.toml have to get past the BOM.
+    (tmp_path / "pyproject.toml").write_bytes(
+        (
+            "\ufeff[tool.uv]\nno-build = true\nrequired-environments = [\"sys_platform == 'win32'\"]\n\n"
+            '[tool.wheelgap]\npython = ["3.13"]\n'
+        ).encode("utf-8")
+    )
+    code, out, err = run(capsys, str(tmp_path), "--json")
+    assert code == 1
+    data = json.loads(out)
+    # the [tool.wheelgap] python key and the required-environments targets apply despite the BOM
+    assert [(t["python"], t["platform"]) for t in data["targets"]] == [("3.13", "win-amd64"), ("3.13", "win-arm64")]
+    # and so does the [tool.uv] no-build policy: sdist-only puresdist is missing, not buildable from source
+    packages = {item["name"]: item for item in data["packages"]}
+    assert packages["puresdist"]["results"] == {"win-amd64": "missing", "win-arm64": "missing"}
+    assert fake_pypi == []
+
+
+def test_a_pyproject_with_a_bom_sets_uv_default_groups(capsys, fake_pypi, fixtures, tmp_path):
+    shutil.copy(fixtures / "uvselect" / "uv.lock", tmp_path)
+    (tmp_path / "pyproject.toml").write_bytes('\ufeff[tool.uv]\ndefault-groups = ["docs"]\n'.encode("utf-8"))
+    # --extra makes wheelgap read [tool.uv] default-groups, which replaces the dev group with docs
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--json", "--extra", "gpu")
+    assert code in (0, 1), err
+    names = {row["name"] for row in json.loads(out)["packages"]}
+    assert {"docstool", "gpu"} <= names
+    assert "devtool" not in names
+
+
+def test_explain_issues_url_text_output(capsys, fake_pypi):
+    code, out, _ = run(capsys, "gapwithissues==1.0", "-p", "3.13", "-t", "linux-x86_64", "--explain")
+    assert code == 1
+    assert "ask for a wheel: https://github.com/example/gapwithissues/issues" in out
+
+
+def test_explain_issues_url_markdown_output(capsys, fake_pypi):
+    code, out, _ = run(capsys, "gapwithissues==1.0", "-p", "3.13", "-t", "linux-x86_64", "--markdown", "--explain")
+    assert code == 1
+    assert "<details><summary>Why (rejected wheels)</summary>" in out
+    assert "ask for a wheel: https://github.com/example/gapwithissues/issues" in out
+
+
+def test_explain_issues_url_json_output(capsys, fake_pypi):
+    code, out, _ = run(capsys, "gapwithissues==1.0", "-p", "3.13", "-t", "linux-x86_64", "--json", "--explain")
+    assert code == 1
+    data = json.loads(out)
+    pkg = next(p for p in data["packages"] if p["name"] == "gapwithissues")
+    assert pkg["issues_url"] == "https://github.com/example/gapwithissues/issues"
+
+
+def test_explain_issues_url_homepage_fallback(capsys, fake_pypi):
+    code, out, _ = run(capsys, "gapwithhome==1.0", "-p", "3.13", "-t", "linux-x86_64", "--explain")
+    assert code == 1
+    assert "ask for a wheel: https://github.com/example/gapwithhome/issues" in out
+
+
+def test_explain_issues_url_insecure_is_rejected(capsys, fake_pypi):
+    code, out, _ = run(capsys, "gapinsecure==1.0", "-p", "3.13", "-t", "linux-x86_64", "--explain")
+    assert code == 1
+    assert "ask for a wheel:" not in out
+
+    code, out, _ = run(capsys, "gapinsecure==1.0", "-p", "3.13", "-t", "linux-x86_64", "--json", "--explain")
+    assert code == 1
+    data = json.loads(out)
+    pkg = next(p for p in data["packages"] if p["name"] == "gapinsecure")
+    assert pkg["issues_url"] is None
+
+
+def _write_transitive_table_lock(tmp_path, *, several=False, marked=False):
+    deps = ['{ name = "mcp" }']
+    if several:
+        deps.extend(['{ name = "requests" }', '{ name = "click" }'])
+    if marked:
+        deps.append('{ name = "platformer", marker = "sys_platform == \'win32\'" }')
+    text = (
+        "version = 1\n"
+        '[[package]]\nname = "app"\nversion = "1"\nsource = { editable = "." }\n'
+        f"dependencies = [{', '.join(deps)}]\n"
+    )
+    for name in ("mcp", "requests", "click", "platformer"):
+        if name != "mcp" and not (several or (marked and name == "platformer")):
+            continue
+        if name == "platformer" and not marked:
+            continue
+        text += (
+            f'[[package]]\nname = "{name}"\nversion = "1"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'dependencies = [{ name = "cryptography" }]\n'
+            f'wheels = [{{ url = "https://files.example/{name}-1-py3-none-any.whl" }}]\n'
+        )
+    text += (
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n'
+    )
+    (tmp_path / "uv.lock").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("markdown", [False, True])
+def test_transitive_gap_table_names_its_direct_parent(capsys, tmp_path, fake_pypi, markdown):
+    _write_transitive_table_lock(tmp_path)
+    args = ["--markdown"] if markdown else []
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline", *args)
+    assert code == 1 and not err
+    assert "cryptography (via mcp)" in out
+    assert "mcp (via" not in out
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize("markdown", [False, True])
+def test_transitive_gap_table_counts_distinct_direct_parents(capsys, tmp_path, fake_pypi, markdown):
+    _write_transitive_table_lock(tmp_path, several=True)
+    args = ["--markdown"] if markdown else []
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline", *args)
+    assert code == 1 and not err
+    assert "cryptography (via mcp +2)" in out
+    assert fake_pypi == []
+
+
+def test_transitive_gap_table_respects_marker_and_selected_graph(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path, marked=True)
+    for target, expected in (
+        ("linux-x86_64", "cryptography (via mcp)"),
+        ("win-amd64", "cryptography (via mcp +1)"),
+    ):
+        code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", target, "--no-dev", "--offline")
+        assert code == 1 and not err
+        assert expected in out
+    assert fake_pypi == []
+
+
+def test_transitive_gap_table_no_graph_quiet_and_json_unchanged(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path)
+    base = (str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    code, out, _ = run(capsys, *base, "-q")
+    assert code == 1 and "via" not in out
+    code, out, _ = run(capsys, *base, "--json", "--explain")
+    assert code == 1
+    crypto = next(p for p in json.loads(out)["packages"] if p["name"] == "cryptography")
+    assert crypto["via"]["linux-x86_64"] == ["app", "mcp", "cryptography"]
+    assert "via_direct" not in crypto
+    code, out, _ = run(capsys, "nowheels", "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 1 and "nowheels" in out and "(via " not in out
+    assert fake_pypi == ["https://pypi.org/pypi/nowheels/json"]
+
+
+def test_poetry_1x_transitive_gap_table_uses_direct_dependency(capsys, tmp_path, fake_pypi):
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "mcp"\nversion = "1"\n'
+        'files = [{ file = "mcp-1-py3-none-any.whl" }]\n'
+        '[package.dependencies]\ncryptography = "*"\n\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'files = [{ file = "cryptography-50.0.2.tar.gz" }]\n\n'
+        '[metadata]\nlock-version = "1.1"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via mcp)" in out
+    assert fake_pypi == []
+
+
+# click needs colorama on Windows only, and the project depends on both (#815). colorama has only an sdist here.
+POETRY_1X_CLICK_COLORAMA = (
+    '[[package]]\nname = "click"\nversion = "8.1.7"\n'
+    'files = [{ file = "click-8.1.7-py3-none-any.whl" }]\n\n[package.dependencies]\n'
+    'colorama = {version = "*", markers = "platform_system == \\"Windows\\""}\n\n'
+    '[[package]]\nname = "colorama"\nversion = "0.4.6"\nfiles = [{ file = "colorama-0.4.6.tar.gz" }]\n\n'
+    '[metadata]\nlock-version = "2.0"\n'
+)
+
+
+def test_poetry_1x_lock_without_its_pyproject_is_unknown_where_it_could_hide_a_gap(capsys, tmp_path, fake_pypi):
+    (tmp_path / "poetry.lock").write_text(POETRY_1X_CLICK_COLORAMA, encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "-t", "win-amd64", "--json")
+    assert code == 1  # used to be a pass, with colorama hidden on Linux and no note
+    rows = {p["name"]: p for p in json.loads(out)["packages"]}
+    assert rows["colorama"]["results"] == {"linux-x86_64": "unknown", "win-amd64": "source"}  # not ✓
+    (reason,) = rows["colorama"]["unknown_reasons"].values()
+    assert "the pyproject.toml beside the lock is needed to tell" in reason
+    assert "(there is no pyproject.toml beside poetry.lock)" in reason
+    assert rows["click"]["results"] == {"linux-x86_64": "wheel", "win-amd64": "wheel"}
+    assert "unknown_reasons" not in rows["click"]
+    assert (
+        "wheelgap: note: a Poetry 1.x lock doesn't record the project's own dependencies, and there is no "
+        "pyproject.toml beside poetry.lock: colorama is `unknown` where no dependency installs it"
+    ) in err
+    # --explain says why, and --ignore takes it like any other unknown.
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--explain")
+    assert "colorama 0.4.6 on linux-x86_64: ? unknown\n  no dependency installs it here" in out
+    for ignore in ("colorama", "colorama:linux-x86_64"):  # and the note doesn't name it then
+        code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--ignore", ignore)
+        assert code == 0 and "Poetry 1.x" not in err, err
+
+
+def test_poetry_1x_lock_without_its_pyproject_answers_the_rest(capsys, tmp_path, fake_pypi):
+    # pywin32 has Windows wheels only, and only app-lib's Windows marker installs it: maybe a direct dependency too.
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "app-lib"\nversion = "1.0"\nfiles = [{ file = "app_lib-1.0-py3-none-any.whl" }]\n\n'
+        '[package.dependencies]\npywin32 = {version = ">=300", markers = "sys_platform == \\"win32\\""}\n'
+        'nowheels = "*"\n\n'
+        '[[package]]\nname = "pywin32"\nversion = "306"\n'
+        'files = [{ file = "pywin32-306-cp313-cp313-win_amd64.whl" }]\n\n'
+        '[[package]]\nname = "nowheels"\nversion = "0.9"\nfiles = [{ file = "nowheels-0.9.tar.gz" }]\n\n'
+        '[metadata]\nlock-version = "1.1"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--json")
+    assert code == 1, err
+    rows = {p["name"]: p for p in json.loads(out)["packages"]}
+    assert rows["pywin32"]["results"] == {"linux-x86_64": "unknown", "win-amd64": "wheel"}
+    assert list(rows["pywin32"]["unknown_reasons"]) == ["linux-x86_64"]
+    assert rows["nowheels"]["results"] == {"linux-x86_64": "source", "win-amd64": "source"}
+    assert "unknown_reasons" not in rows["nowheels"]
+    # The Python API gives the same answer and reason.
+    lin, win = wheelgap.make_targets(["3.13"], ["linux-x86_64", "win-amd64"])
+    results = {r.name: r for r in wheelgap.check_lockfile(tmp_path / "poetry.lock", [lin, win])}
+    assert results["pywin32"].statuses == {lin: Status.UNKNOWN, win: Status.WHEEL}
+    assert "pyproject.toml beside the lock is needed" in results["pywin32"].unknown_reasons[lin]
+    assert results["pywin32"].to_dict()["unknown_reasons"] == {
+        "3.13 linux-x86_64": results["pywin32"].unknown_reasons[lin]
+    }
+
+
+def test_poetry_1x_lock_without_its_pyproject_names_at_most_five_packages(capsys, tmp_path, fake_pypi):
+    names = [f"nvidia-lib{i}" for i in range(7)]
+    lock = '[[package]]\nname = "torch"\nversion = "2"\nfiles = [{ file = "torch-2-py3-none-any.whl" }]\n\n'
+    lock += "[package.dependencies]\n" + "".join(
+        f'{n} = {{version = "*", markers = "sys_platform == \\"linux\\""}}\n' for n in names
+    )
+    wheel = "{}-1-py3-none-manylinux_2_17_x86_64.whl"
+    lock += "".join(
+        f'\n[[package]]\nname = "{n}"\nversion = "1"\nfiles = [{{ file = "{wheel.format(n.replace("-", "_"))}" }}]\n'
+        for n in names
+    )
+    (tmp_path / "poetry.lock").write_text(lock + '\n[metadata]\nlock-version = "2.0"\n', encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64,win-amd64")
+    assert code == 1
+    assert ": nvidia-lib0, nvidia-lib1, nvidia-lib2, nvidia-lib3, nvidia-lib4 and 2 more are `unknown`" in err
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "why"),
+    [
+        ("[tool.ruff]\nline-length = 100\n", "the pyproject.toml beside poetry.lock declares no dependencies"),
+        ("[tool.poetry\n", "the pyproject.toml beside poetry.lock can't be read"),
+    ],
+)
+def test_poetry_1x_lock_with_a_pyproject_that_declares_nothing_is_unknown_too(tmp_path, fake_pypi, pyproject, why):
+    (tmp_path / "poetry.lock").write_text(POETRY_1X_CLICK_COLORAMA, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    # The Python API: the command line refuses a pyproject.toml that isn't TOML for its [tool.wheelgap] table first.
+    (lin,) = wheelgap.make_targets(["3.13"], ["linux-x86_64"])
+    results = {r.name: r for r in wheelgap.check_lockfile(tmp_path / "poetry.lock", [lin])}
+    assert results["colorama"].statuses == {lin: Status.UNKNOWN}  # a [tool.ruff]-only one used to give ✓
+    assert results["colorama"].unknown_reasons[lin].endswith(f"({why})")
+
+
+def test_poetry_1x_lock_with_its_pyproject_checks_direct_dependencies_everywhere(capsys, tmp_path, fake_pypi):
+    (tmp_path / "poetry.lock").write_text(POETRY_1X_CLICK_COLORAMA, encoding="utf-8")
+    pyproject = '[tool.poetry.dependencies]\npython = "^3.11"\nclick = "^8.1"\ncolorama = "^0.4"\n'
+    (tmp_path / "pyproject.toml").write_bytes(b"\xef\xbb\xbf" + pyproject.encode())  # a BOM is still readable
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 1, err
+    (row,) = [p for p in json.loads(out)["packages"] if p["name"] == "colorama"]
+    assert row["results"]["linux-x86_64"] == "source" and "unknown_reasons" not in row
+    assert "note:" not in err
+
+
+def test_poetry_1x_lock_without_its_pyproject_is_checked_when_nothing_left_out_has_a_gap(capsys, tmp_path, fake_pypi):
+    # colorama has a pure wheel: needed on Linux or not, the answer is the same.
+    lock = POETRY_1X_CLICK_COLORAMA.replace("colorama-0.4.6.tar.gz", "colorama-0.4.6-py2.py3-none-any.whl")
+    (tmp_path / "poetry.lock").write_text(lock, encoding="utf-8")
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "-t", "win-amd64")
+    assert code == 0 and "note:" not in err, err
+
+
+def test_poetry_1x_lock_without_its_pyproject_counts_another_installed_version(capsys, tmp_path, fake_pypi):
+    # On 3.12, app-lib installs numpy 1.26.4 (with a wheel); the left-out 1.24.4 isn't another package to doubt.
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "app-lib"\nversion = "1.0"\nfiles = [{ file = "app_lib-1.0-py3-none-any.whl" }]\n\n'
+        '[package.dependencies]\nnumpy = [{version = "1.24.4", markers = "python_version < \\"3.9\\""}, '
+        '{version = ">=1.26", markers = "python_version >= \\"3.9\\""}]\n\n'
+        '[[package]]\nname = "numpy"\nversion = "1.24.4"\nfiles = [{ file = "numpy-1.24.4.tar.gz" }]\n\n'
+        '[[package]]\nname = "numpy"\nversion = "1.26.4"\n'
+        'files = [{ file = "numpy-1.26.4-cp312-cp312-manylinux_2_17_x86_64.whl" }]\n\n'
+        '[metadata]\nlock-version = "1.1"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.12", "-t", "linux-x86_64", "--json")
+    assert code == 0 and "note:" not in err, err
+    assert {(p["name"], p["version"]): p["results"] for p in json.loads(out)["packages"]} == {
+        ("app-lib", "1.0"): {"linux-x86_64": "wheel"},
+        ("numpy", "1.26.4"): {"linux-x86_64": "wheel"},
+    }
+
+
+def test_a_failing_via_hint_never_costs_the_check(capsys, tmp_path, fake_pypi, monkeypatch):
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "mcp"\nversion = "1"\n'
+        'files = [{ file = "mcp-1-py3-none-any.whl" }]\n'
+        '[package.dependencies]\ncryptography = "*"\n\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'files = [{ file = "cryptography-50.0.2.tar.gz" }]\n\n'
+        '[metadata]\nlock-version = "1.1"\n',
+        encoding="utf-8",
+    )
+
+    def broken(*args, **kwargs):
+        raise KeyError("a lockfile shape the hint code didn't expect")
+
+    monkeypatch.setattr("wheelgap.check.direct_dependencies", broken)
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography" in out and "(via" not in out
+
+
+def test_gap_directly_required_is_not_labelled_via(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path)
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        lock.read_text(encoding="utf-8").replace(
+            'dependencies = [{ name = "mcp" }]',
+            'dependencies = [{ name = "mcp" }, { name = "cryptography" }]',
+        ),
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and "cryptography" in out and "cryptography (via" not in out
+    assert fake_pypi == []
+
+
+def test_selected_uv_extra_is_attributed_only_to_the_direct_requester(capsys, tmp_path, fake_pypi):
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        '[[package]]\nname = "app"\nversion = "1"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "mcp" }, { name = "plain" }]\n'
+        '[[package]]\nname = "mcp"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "shared", extra = ["crypto"] }]\n'
+        'wheels = [{ url = "https://files.example/mcp-1-py3-none-any.whl" }]\n'
+        '[[package]]\nname = "plain"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "shared" }]\n'
+        'wheels = [{ url = "https://files.example/plain-1-py3-none-any.whl" }]\n'
+        '[[package]]\nname = "shared"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://files.example/shared-1-py3-none-any.whl" }]\n'
+        '[package.optional-dependencies]\ncrypto = [{ name = "cryptography" }]\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "--no-dev", "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via mcp)" in out
+    assert "cryptography (via mcp +1)" not in out
+    assert fake_pypi == []
+
+
+def test_default_uv_extra_is_attributed_only_to_the_direct_requester(capsys, tmp_path, fake_pypi):
+    # With no --extra/--group/--no-dev the hint walks extras per owner too: shared[crypto] is only mcp's.
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        '[[package]]\nname = "app"\nversion = "1"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "plain" }, { name = "mcp" }]\n'
+        '[[package]]\nname = "mcp"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "shared", extra = ["crypto"] }]\n'
+        'wheels = [{ url = "https://files.example/mcp-1-py3-none-any.whl" }]\n'
+        '[[package]]\nname = "plain"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "shared" }]\n'
+        'wheels = [{ url = "https://files.example/plain-1-py3-none-any.whl" }]\n'
+        '[[package]]\nname = "shared"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://files.example/shared-1-py3-none-any.whl" }]\n'
+        '[package.optional-dependencies]\ncrypto = [{ name = "cryptography" }]\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via mcp)" in out
+    assert "via plain" not in out and "(via mcp +1)" not in out
+    assert fake_pypi == []
+
+
+def test_whole_lock_hints_gap_reached_through_second_member_extra(capsys, tmp_path, fake_pypi):
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        "[manifest]\n"
+        'members = ["second"]\n'
+        "[[package]]\n"
+        'name = "app"\n'
+        'version = "1"\n'
+        'source = { editable = "." }\n'
+        "[[package]]\n"
+        'name = "second"\n'
+        'version = "1"\n'
+        'source = { editable = "packages/second" }\n'
+        "[package.optional-dependencies]\n"
+        'extra = [{ name = "cryptography" }]\n'
+        "[[package]]\n"
+        'name = "cryptography"\n'
+        'version = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via second)" in out
+    assert fake_pypi == []
+    code, out, _ = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--explain")
+    assert code == 1 and "via: second → cryptography" in out
+    code, out, _ = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--no-dev", "--offline")
+    assert code == 0 and "cryptography" not in out
+
+
+def test_whole_lock_hints_gap_reached_through_non_default_group(capsys, tmp_path, fake_pypi):
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        "[[package]]\n"
+        'name = "app"\n'
+        'version = "1"\n'
+        'source = { editable = "." }\n'
+        "[package.dev-dependencies]\n"
+        'lint = [{ name = "tool" }]\n'
+        "[[package]]\n"
+        'name = "tool"\n'
+        'version = "1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "cryptography" }]\n'
+        'wheels = [{ url = "https://files.example/tool-1-py3-none-any.whl" }]\n'
+        "[[package]]\n"
+        'name = "cryptography"\n'
+        'version = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via tool)" in out
+    assert fake_pypi == []
+
+
+def test_whole_lock_hints_gap_in_second_member_group_name_the_group_dependency(capsys, tmp_path, fake_pypi):
+    # --explain starts a group's path at the group, not the member, so the hint names the group's dependency.
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        "[manifest]\n"
+        'members = ["second"]\n'
+        "[[package]]\n"
+        'name = "app"\n'
+        'version = "1"\n'
+        'source = { editable = "." }\n'
+        "[[package]]\n"
+        'name = "second"\n'
+        'version = "1"\n'
+        'source = { editable = "packages/second" }\n'
+        "[package.dev-dependencies]\n"
+        'lint = [{ name = "tool" }]\n'
+        "[[package]]\n"
+        'name = "tool"\n'
+        'version = "1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "cryptography" }]\n'
+        'wheels = [{ url = "https://files.example/tool-1-py3-none-any.whl" }]\n'
+        "[[package]]\n"
+        'name = "cryptography"\n'
+        'version = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via tool)" in out and "via second" not in out
+    code, out, _ = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--explain")
+    assert code == 1 and "via: (lint group) → tool → cryptography" in out
+    assert fake_pypi == []
+
+
+def test_whole_lock_explain_path_goes_through_the_edge_that_asks_for_the_extra(capsys, tmp_path, fake_pypi):
+    # app needs alpha and beta; only beta asks for alpha[x], which pulls in cryptography. The path must go through beta.
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        "[[package]]\n"
+        'name = "app"\n'
+        'version = "1"\n'
+        'source = { editable = "." }\n'
+        'dependencies = [{ name = "alpha" }, { name = "beta" }]\n'
+        "[[package]]\n"
+        'name = "alpha"\n'
+        'version = "1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://files.example/alpha-1-py3-none-any.whl" }]\n'
+        "[package.optional-dependencies]\n"
+        'x = [{ name = "cryptography" }]\n'
+        "[[package]]\n"
+        'name = "beta"\n'
+        'version = "1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "alpha", extra = ["x"] }]\n'
+        'wheels = [{ url = "https://files.example/beta-1-py3-none-any.whl" }]\n'
+        "[[package]]\n"
+        'name = "cryptography"\n'
+        'version = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--explain")
+    assert code == 1 and not err
+    assert "cryptography (via beta)" in out
+    assert "via: app → beta → alpha → cryptography" in out
+    assert fake_pypi == []
+
+
+def test_whole_lock_hints_in_virtual_workspace_name_the_direct_dependency(capsys, tmp_path, fake_pypi):
+    # With no project at the root, every member is where uv sync starts, so hints name the dependency, not the member.
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        "[manifest]\n"
+        'members = ["api"]\n'
+        "[[package]]\n"
+        'name = "api"\n'
+        'version = "1"\n'
+        'source = { editable = "packages/api" }\n'
+        'dependencies = [{ name = "tool" }]\n'
+        "[[package]]\n"
+        'name = "tool"\n'
+        'version = "1"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "cryptography" }]\n'
+        'wheels = [{ url = "https://files.example/tool-1-py3-none-any.whl" }]\n'
+        "[[package]]\n"
+        'name = "cryptography"\n'
+        'version = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert code == 1 and not err
+    assert "cryptography (via tool)" in out and "via api" not in out
+    assert fake_pypi == []
+
+
+def test_poetry_extra_edge_credits_nobody(capsys, tmp_path, fake_pypi):
+    # Poetry's graph doesn't record which parent asked for an extra, so a package behind one gets no (via ...) hint.
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "plain"\nversion = "1"\n'
+        'files = [{ file = "plain-1-py3-none-any.whl" }]\n'
+        '[package.dependencies]\nshared = "*"\n\n'
+        '[[package]]\nname = "shared"\nversion = "1"\n'
+        'files = [{ file = "shared-1-py3-none-any.whl" }]\n'
+        '[package.dependencies]\ncryptography = { version = "*", optional = true, markers = \'extra == "crypto"\' }\n\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'files = [{ file = "cryptography-50.0.2.tar.gz" }]\n\n'
+        '[metadata]\nlock-version = "1.1"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64", "--offline")
+    assert "via plain" not in out
+
+
+def test_explain_issues_url_once_per_release(capsys, fake_pypi):
+    args = ("gapwithissues==1.0", "-p", "3.12,3.13", "-t", "linux-x86_64,linux-aarch64", "--explain")
+    code, out, _ = run(capsys, *args)
+    assert code == 1
+    assert out.count("ask for a wheel: https://github.com/example/gapwithissues/issues") == 1
+
+
+def test_explain_issues_url_survives_the_cache_with_two_pythons(capsys, fake_pypi):
+    # With several Pythons the metadata lands on per-Python copies; the cached rerun must still show the link.
+    args = ("gapwithissues==1.0", "-p", "3.12,3.13", "-t", "linux-x86_64", "--explain")
+    for _ in range(2):  # the second run reads the pinned release from the lookup cache
+        code, out, _err = run(capsys, *args)
+        assert code == 1
+        assert "ask for a wheel: https://github.com/example/gapwithissues/issues" in out
+
+
+def _direct(capsys, *args):
+    code, out, err = run(capsys, *args, "--offline", "--json", "--explain")
+    assert code == 1, err
+    return {p["name"]: p["direct"] for p in json.loads(out)["packages"]}
+
+
+def test_json_explain_direct_names_the_direct_dependency(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path)
+    direct = _direct(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64")
+    assert direct["cryptography"] == {"linux-x86_64": ["mcp"]}
+    assert direct["mcp"] == {}  # no gap
+    assert fake_pypi == []
+
+
+def test_json_explain_direct_lists_every_direct_dependency_that_leads_to_it(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path, several=True)
+    direct = _direct(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64")
+    assert sorted(direct["cryptography"]["linux-x86_64"]) == ["click", "mcp", "requests"]
+
+
+def test_json_explain_direct_is_per_target_and_gap_targets_only(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path, marked=True)
+    direct = _direct(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--no-dev")
+    assert {k: sorted(v) for k, v in direct["cryptography"].items()} == {
+        "linux-x86_64": ["mcp"],
+        "win-amd64": ["mcp", "platformer"],
+    }
+    # A target where the package has a wheel gets no entry, like `via`.
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        lock.read_text(encoding="utf-8").replace(
+            'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+            'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n'
+            'wheels = [{ url = "https://files.example/cryptography-50.0.2-cp313-cp313-win_amd64.whl" }]\n',
+        ),
+        encoding="utf-8",
+    )
+    direct = _direct(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--no-dev")
+    assert direct["cryptography"] == {"linux-x86_64": ["mcp"]}
+
+
+def test_json_explain_direct_is_empty_for_a_direct_dependency(capsys, tmp_path, fake_pypi):
+    _write_transitive_table_lock(tmp_path)
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        lock.read_text(encoding="utf-8").replace(
+            'dependencies = [{ name = "mcp" }]',
+            'dependencies = [{ name = "mcp" }, { name = "cryptography" }]',
+        ),
+        encoding="utf-8",
+    )
+    assert _direct(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64")["cryptography"] == {}
+
+
+def test_json_explain_direct_from_poetry_1x(capsys, tmp_path, fake_pypi):
+    (tmp_path / "poetry.lock").write_text(
+        '[[package]]\nname = "mcp"\nversion = "1"\n'
+        'files = [{ file = "mcp-1-py3-none-any.whl" }]\n'
+        '[package.dependencies]\ncryptography = "*"\n\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'files = [{ file = "cryptography-50.0.2.tar.gz" }]\n\n'
+        '[metadata]\nlock-version = "1.1"\n',
+        encoding="utf-8",
+    )
+    direct = _direct(capsys, str(tmp_path), "-p", "3.13", "-t", "linux-x86_64")
+    assert direct["cryptography"] == {"linux-x86_64": ["mcp"]}
+
+
+def test_json_explain_direct_extra_edge_is_only_the_requesters(capsys, tmp_path, fake_pypi):
+    # shared[crypto] pulls cryptography in for mcp only; plain needs shared without the extra.
+    (tmp_path / "uv.lock").write_text(
+        "version = 1\n"
+        '[[package]]\nname = "app"\nversion = "1"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "mcp" }, { name = "plain" }]\n'
+        '[[package]]\nname = "mcp"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "shared", extra = ["crypto"] }]\n'
+        'wheels = [{ url = "https://files.example/mcp-1-py3-none-any.whl" }]\n'
+        '[[package]]\nname = "plain"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'dependencies = [{ name = "shared" }]\n'
+        'wheels = [{ url = "https://files.example/plain-1-py3-none-any.whl" }]\n'
+        '[[package]]\nname = "shared"\nversion = "1"\nsource = { registry = "https://pypi.org/simple" }\n'
+        'wheels = [{ url = "https://files.example/shared-1-py3-none-any.whl" }]\n'
+        '[package.optional-dependencies]\ncrypto = [{ name = "cryptography" }]\n'
+        '[[package]]\nname = "cryptography"\nversion = "50.0.2"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://files.example/cryptography-50.0.2.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    direct = _direct(capsys, str(tmp_path), "--no-dev", "-p", "3.13", "-t", "linux-x86_64")
+    assert direct["cryptography"] == {"linux-x86_64": ["mcp"]}
+
+
+def test_json_explain_direct_without_a_graph_and_without_explain(capsys, tmp_path, fake_pypi):
+    code, out, _ = run(capsys, "nowheels", "-p", "3.13", "-t", "linux-x86_64", "--json", "--explain")
+    assert code == 1
+    assert json.loads(out)["packages"][0]["direct"] == {}
+    _write_transitive_table_lock(tmp_path)
+    code, out, _ = run(capsys, str(tmp_path / "uv.lock"), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--json")
+    assert code == 1
+    assert all("direct" not in p for p in json.loads(out)["packages"])
+
+
+SCRIPT_METADATA = '# /// script\n# dependencies = ["nowheels==0.9"]\n# requires-python = ">=3.13"\n# ///\n'
+
+
+def test_script_input_checks_dependencies(capsys, fake_pypi, tmp_path):
+    script = tmp_path / "example.py"
+    script.write_text(SCRIPT_METADATA + 'print("hello")\n', encoding="utf-8")
+    code, out, err = run(capsys, str(script), "-p", "3.13", "-t", "win-arm64")
+    assert code == 1
+    assert "nowheels" in out.lower()
+    assert "direct dependencies only" in err
+    assert "add --deps" in err
+
+
+@pytest.mark.parametrize(
+    "text, error",
+    [
+        ('print("hello")\n', "no # /// script block"),
+        (SCRIPT_METADATA + "\n" + SCRIPT_METADATA, "more than one # /// script block"),
+        ("# /// script\n# dependencies = [\n# ///\n", "invalid TOML in the # /// script block"),
+        ("# /// script\n# dependencies = 123\n# ///\n", "the # /// script block's dependencies must be a list"),
+    ],
+)
+def test_script_input_errors(capsys, fake_pypi, tmp_path, text, error):
+    script = tmp_path / "example.py"
+    script.write_text(text, encoding="utf-8")
+    code, out, err = run(capsys, str(script), "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert error in err
+    assert "[project]" not in err and "pyproject.toml" not in err
+    assert fake_pypi == []
+
+
+def test_script_block_text_inside_another_block_isnt_read(capsys, fake_pypi, tmp_path):
+    # The specification's regex matches whole blocks: a `# /// script` line in another block's content is content.
+    script = tmp_path / "example.py"
+    script.write_text(
+        "# /// example\n"
+        "# This is how a script declares its dependencies:\n"
+        "# /// script\n"
+        '# dependencies = ["private-name"]\n'
+        "# ///\n"
+        "# ///\n"
+        "\n" + SCRIPT_METADATA,
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(script), "-p", "3.13", "-t", "win-arm64")
+    assert code == 1
+    assert "nowheels" in out.lower()
+    assert all("private-name" not in url for url in fake_pypi)
+
+
+def test_script_with_a_bom_is_read(capsys, fake_pypi, tmp_path):
+    script = tmp_path / "example.py"
+    script.write_bytes(b"\xef\xbb\xbf" + SCRIPT_METADATA.encode("utf-8"))
+    code, out, err = run(capsys, str(script), "-p", "3.13", "-t", "win-arm64")
+    assert code == 1
+    assert "nowheels" in out.lower()
+
+
+def test_script_that_isnt_utf8_is_an_input_error(capsys, fake_pypi, tmp_path):
+    script = tmp_path / "example.py"
+    script.write_bytes(SCRIPT_METADATA.encode("utf-8") + "# café\n".encode("latin-1"))
+    code, out, err = run(capsys, str(script), "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert "isn't UTF-8" in err
+    assert "Traceback" not in err
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize(
+    "flag", [["--group", "dev"], ["--only-group", "dev"], ["--no-dev"], ["--extra", "test"], ["--all-extras"]]
+)
+def test_script_refuses_extras_and_groups(capsys, fake_pypi, tmp_path, flag):
+    script = tmp_path / "example.py"
+    script.write_text(SCRIPT_METADATA, encoding="utf-8")
+    code, out, err = run(capsys, str(script), *flag, "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert "don't apply to a script" in err
+    assert "pyproject.toml" not in err
+    assert fake_pypi == []
+
+
+def test_script_input_requires_python_note(capsys, fake_pypi, tmp_path):
+    script = tmp_path / "example.py"
+    script.write_text(SCRIPT_METADATA, encoding="utf-8")
+    code, out, err = run(capsys, str(script), "-p", "3.12", "-p", "3.13", "-t", "win-arm64")
+    assert code == 1
+    assert "requires Python >=3.13, which leaves out Python 3.12" in err
+
+
+def test_script_input_private_index_is_not_pypi_only(tmp_path):
+    from wheelgap.sources import load_file
+
+    script = tmp_path / "example.py"
+    script.write_text(
+        SCRIPT_METADATA.replace("# ///\n", '# [[tool.uv.index]]\n# url = "https://private.example/simple"\n# ///\n'),
+        encoding="utf-8",
+    )
+    assert not load_file(script).pypi_only
+
+
+def test_missing_py_name_is_still_a_package(capsys, fake_pypi, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    code, out, err = run(capsys, "discord.py", "-p", "3.13", "-t", "win-arm64")
+    assert code == 1  # not on the fake index: unknown, not an input error
+    assert "https://pypi.org/pypi/discord-py/json" in fake_pypi
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_script_metadata_ignores_unclosed_and_other_blocks(capsys, fake_pypi, tmp_path, newline):
+    script = tmp_path / "example.py"
+    text = (
+        '# /// other\n# dependencies = ["private-name"]\n# ///\n\n' + SCRIPT_METADATA + "\n# /// script\n# incomplete"
+    )
+    script.write_bytes(text.replace("\n", newline).encode("utf-8"))
+    code, out, err = run(capsys, str(script), "-p", "3.13", "-t", "win-arm64")
+    assert code == 1
+    assert "nowheels" in out.lower()
+    assert all("private-name" not in url for url in fake_pypi)
+
+
+def test_script_deps_refuses_private_index(capsys, fake_pypi, tmp_path):
+    script = tmp_path / "example.py"
+    script.write_text(
+        SCRIPT_METADATA.replace("# ///\n", '# [[tool.uv.index]]\n# url = "https://private.example/simple"\n# ///\n'),
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(script), "--deps", "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert "the script configures an installer index or source; --deps uses only PyPI" in err
+    assert "--deps uses only PyPI, so check its lock (uv lock --script) instead" in err
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize("script", [False, True])
+@pytest.mark.parametrize("cutoff", ["2025-01-01", "2025-01-02T00:00:00Z"])
+def test_project_exclude_newer_limits_range_resolution(fake_pypi, capsys, tmp_path, monkeypatch, script, cutoff):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "dated",
+        {
+            "1.0": [{"filename": "dated-1.0-py3-none-any.whl", "upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+            "2.0": [{"filename": "dated-2.0.tar.gz", "upload_time_iso_8601": "2025-02-01T00:00:00Z"}],
+        },
+    )
+    if script:
+        path = tmp_path / "example.py"
+        path.write_text(
+            f'# /// script\n# dependencies = ["dated>=1"]\n# [tool.uv]\n# exclude-newer = "{cutoff}"\n# ///\n',
+            encoding="utf-8",
+        )
+    else:
+        path = tmp_path / "pyproject.toml"
+        path.write_text(
+            f'[project]\ndependencies = ["dated>=1"]\n[tool.uv]\nexclude-newer = "{cutoff}"\n', encoding="utf-8"
+        )
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 0
+    assert json.loads(out)["packages"][0]["version"] == "1.0"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '"1 month"',  # uv refuses months and years: they have no fixed length
+        '"P1Y"',
+        '"3 fortnights"',
+        '"3 dayz"',
+        '" 3 days"',
+        '"1 day and 2 hours"',
+        '"5000000 days"',  # further back than uv's earliest timestamp
+        '"2025-02-30"',
+        "123",
+        "true",
+        '{ timestamp = "2025-01-01T00:00:00Z", span = "P3D" }',  # uv's table form, which wheelgap doesn't read
+    ],
+)
+def test_project_exclude_newer_rejects_invalid_cutoffs(fake_pypi, capsys, tmp_path, value):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(f'[project]\ndependencies = ["nowheels"]\n[tool.uv]\nexclude-newer = {value}\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert f"{path}: [tool.uv] exclude-newer must be a date, an RFC 3339 timestamp, false or a duration: " in err
+    assert fake_pypi == []
+
+
+RELEASED = {  # 2.0 came out on 2025-02-01; the tests below run "now" a few days later
+    "1.0": [{"filename": "dated-1.0-py3-none-any.whl", "upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+    "2.0": [{"filename": "dated-2.0-py3-none-any.whl", "upload_time_iso_8601": "2025-02-01T00:00:00Z"}],
+}
+
+
+@pytest.fixture
+def now_is(monkeypatch):
+    """Set the time uv's relative exclude-newer durations count back from."""
+    from datetime import datetime
+
+    from wheelgap import cutoff
+
+    def set_now(text):
+        monkeypatch.setattr(cutoff, "current_time", lambda: datetime.fromisoformat(text))
+
+    return set_now
+
+
+@pytest.mark.parametrize("script", [False, True])
+@pytest.mark.parametrize(
+    "duration, version, cutoff",
+    [
+        ("3 days", "1.0", "2025-01-31T00:00:00Z"),
+        ("P3D", "1.0", "2025-01-31T00:00:00Z"),
+        ("1 week", "1.0", "2025-01-27T00:00:00Z"),
+        ("1 day", "2.0", "2025-02-02T00:00:00Z"),
+        ("24 hours", "2.0", "2025-02-02T00:00:00Z"),
+        ("PT36H", "2.0", "2025-02-01T12:00:00Z"),
+        ("2 days", "1.0", "2025-02-01T00:00:00Z"),  # a file uploaded at the cutoff itself is left out, as by uv
+        ("47h 59m 59.999s", "2.0", "2025-02-01T00:00:00.001000Z"),
+        ("-3 days", "1.0", "2025-01-31T00:00:00Z"),  # uv takes the duration's absolute value
+        ("3 days ago", "1.0", "2025-01-31T00:00:00Z"),
+        ("0 days", "2.0", "2025-02-03T00:00:00Z"),
+    ],
+)
+def test_project_exclude_newer_duration_counts_back_from_now(
+    fake_pypi, capsys, tmp_path, monkeypatch, now_is, script, duration, version, cutoff
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", RELEASED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    now_is("2025-02-03T00:00:00+00:00")
+    if script:
+        path = tmp_path / "example.py"
+        text = f'# /// script\n# dependencies = ["dated>=1"]\n# [tool.uv]\n# exclude-newer = "{duration}"\n# ///\n'
+    else:
+        path = tmp_path / "pyproject.toml"
+        text = f'[project]\ndependencies = ["dated>=1"]\n[tool.uv]\nexclude-newer = "{duration}"\n'
+    path.write_text(text, encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 0
+    assert json.loads(out)["packages"][0]["version"] == version
+    assert (
+        f"wheelgap: note: {path.name}: a duration counts back from the time of this run, as uv counts it back from "
+        f'the time it resolves: exclude-newer = "{duration}" is {cutoff}\n'
+    ) in err
+    # -q drops the note, not the cutoff.
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json", "-q")
+    assert json.loads(out)["packages"][0]["version"] == version and "a duration counts back" not in err
+
+
+def test_project_exclude_newer_duration_moves_with_the_clock(fake_pypi, capsys, tmp_path, monkeypatch, now_is):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", RELEASED)
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[project]\ndependencies = ["dated"]\n[tool.uv]\nexclude-newer = "1 week"\n', encoding="utf-8")
+    versions = []
+    for now in ("2025-02-07T23:59:59+00:00", "2025-02-08T00:00:00+00:00", "2025-02-08T00:00:00.001+00:00"):
+        now_is(now)
+        code, out, _ = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+        versions.append(json.loads(out)["packages"][0]["version"])
+    assert versions == ["1.0", "1.0", "2.0"]  # 2.0 is a week old one millisecond after 2025-02-08T00:00:00Z
+
+
+@pytest.mark.parametrize(
+    "settings, version, notes",
+    [
+        ('exclude-newer = "1 week"\nexclude-newer-package = { Dated = "1 day" }', "2.0", 2),
+        ('exclude-newer = "1 day"\nexclude-newer-package = { dated = "P1W" }', "1.0", 2),
+        ('exclude-newer = "2025-03-01"\nexclude-newer-package = { dated = "1 week" }', "1.0", 1),
+        ('exclude-newer = "1 week"\nexclude-newer-package = { dated = false }', "2.0", 1),
+        ('exclude-newer = "1 week"\nexclude-newer-package = { other = "1 day" }', "1.0", 2),
+        ("exclude-newer = false", "2.0", 0),  # uv: no cutoff, whatever the user's own settings say
+        ('exclude-newer = false\nexclude-newer-package = { dated = "30 days" }', "1.0", 1),
+    ],
+)
+def test_project_exclude_newer_durations_per_package(
+    fake_pypi, capsys, tmp_path, monkeypatch, now_is, settings, version, notes
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", RELEASED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    now_is("2025-02-03T00:00:00+00:00")
+    path = tmp_path / "pyproject.toml"
+    path.write_text(f'[project]\ndependencies = ["dated"]\n[tool.uv]\n{settings}\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 0 and json.loads(out)["packages"][0]["version"] == version
+    assert err.count("a duration counts back") == bool(notes) and err.count('" is 2025-') == notes
+
+
+def test_exclude_newer_duration_in_a_uv_toml_beside_it(fake_pypi, capsys, tmp_path, monkeypatch, now_is):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", RELEASED)
+    now_is("2025-02-03T00:00:00+00:00")
+    (tmp_path / "uv.toml").write_text('exclude-newer = "3 days"\n', encoding="utf-8")
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[project]\ndependencies = ["dated"]\n[tool.uv]\nexclude-newer = "1 day"\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 0 and json.loads(out)["packages"][0]["version"] == "1.0"
+    assert 'exclude-newer = "3 days" is 2025-01-31T00:00:00Z' in err
+
+
+DATED = {
+    "1.0": [
+        {"filename": "dated-1.0.tar.gz", "upload_time_iso_8601": "2024-01-01T00:00:00Z"},
+        # A wheel added to 1.0 after the cutoff, as projects do for a new Python: uv leaves it out.
+        {"filename": "dated-1.0-cp313-cp313-win_arm64.whl", "upload_time_iso_8601": "2025-02-01T00:00:00Z"},
+    ],
+    "2.0": [{"filename": "dated-2.0-py3-none-any.whl", "upload_time_iso_8601": "2025-02-01T00:00:00Z"}],
+}
+
+
+@pytest.mark.parametrize(
+    "requirement, result, error",
+    [
+        ("dated", "source", None),
+        ("dated==1.0", "source", None),  # an exact pin too: uv filters every file, pinned or not
+        ("dated==2.0", "unknown", "2.0 was uploaded after exclude-newer (2025-01-01T00:00:00Z), so uv won't install"),
+    ],
+)
+def test_project_exclude_newer_applies_to_exact_pins(
+    fake_pypi, capsys, tmp_path, monkeypatch, requirement, result, error
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        f'[project]\ndependencies = ["{requirement}"]\n[tool.uv]\nexclude-newer = "2025-01-01T00:00:00Z"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 1
+    package = json.loads(out)["packages"][0]
+    assert package["results"] == {"win-arm64": result}
+    assert (error in package["error"]) if error else not package.get("error")
+
+
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ('exclude-newer = "2025-01-01T00:00:00Z"\nexclude-newer-package = { dated = false }', "2.0"),
+        ('exclude-newer = "2025-01-01T00:00:00Z"\nexclude-newer-package = { Dated = "2025-03-01" }', "2.0"),
+        ('exclude-newer = "2025-03-01"\nexclude-newer-package = { dated = "2025-01-01T00:00:00Z" }', "1.0"),
+        ('exclude-newer-package = { dated = "2025-01-01T00:00:00Z" }', "1.0"),
+        ('exclude-newer-package = { other = "2025-01-01T00:00:00Z" }', "2.0"),
+    ],
+)
+def test_project_exclude_newer_package_overrides_the_cutoff(
+    fake_pypi, capsys, tmp_path, monkeypatch, settings, expected
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    path = tmp_path / "pyproject.toml"
+    path.write_text(f'[project]\ndependencies = ["dated"]\n[tool.uv]\n{settings}\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert json.loads(out)["packages"][0]["version"] == expected
+    # Only the --deps note mentions the cutoff: nothing about the settings themselves.
+    assert "the newest matching release uploaded before exclude-newer" in err
+    assert err.count("exclude-newer") == 1
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        'exclude-newer-package = { dated = "7 months" }',
+        'exclude-newer-package = { dated = "7 dys" }',
+        "exclude-newer-package = { dated = true }",
+        'exclude-newer-package = "2025-01-01"',
+        'exclude-newer-package = { dated = "2025-01-01", Dated = "2025-01-02" }',
+    ],
+)
+def test_project_exclude_newer_package_rejects_what_it_cannot_read(fake_pypi, capsys, tmp_path, settings):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(f'[project]\ndependencies = ["dated"]\n[tool.uv]\n{settings}\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert "exclude-newer-package" in err
+    assert fake_pypi == []
+
+
+def test_project_exclude_newer_is_read_from_a_uv_toml_beside_it(fake_pypi, capsys, tmp_path, monkeypatch):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    # uv reads a uv.toml beside pyproject.toml in place of its [tool.uv].
+    (tmp_path / "uv.toml").write_text('exclude-newer = "2025-01-01T00:00:00Z"\n', encoding="utf-8")
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\ndependencies = ["dated"]\n[tool.uv]\nexclude-newer = "2025-03-01T00:00:00Z"\n', encoding="utf-8"
+    )
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert json.loads(out)["packages"][0]["version"] == "1.0"
+
+
+@pytest.mark.parametrize("script", [False, True])
+def test_exclude_newer_wheelgap_does_not_read_is_a_note(fake_pypi, capsys, tmp_path, monkeypatch, script):
+    (tmp_path / "uv.toml").write_text('exclude-newer = "2025-01-01T00:00:00Z"\n', encoding="utf-8")
+    member = tmp_path / "member"
+    member.mkdir()
+    if script:
+        path = member / "example.py"
+        path.write_text('# /// script\n# dependencies = ["purewheel"]\n# ///\n', encoding="utf-8")
+    else:
+        path = member / "pyproject.toml"
+        path.write_text('[project]\ndependencies = ["purewheel"]\n', encoding="utf-8")
+    monkeypatch.setenv("UV_EXCLUDE_NEWER", "2025-01-01")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "-q")
+    assert code == 0
+    applies = (
+        "which uv may apply here too; wheelgap reads only the script's own block"
+        if script
+        else "which uv applies here, as this pyproject.toml has no uv settings of its own"
+    )
+    assert f"{(tmp_path / 'uv.toml').resolve()} sets exclude-newer, {applies}" in err
+    assert "UV_EXCLUDE_NEWER is set" in err
+
+
+def test_project_with_own_uv_settings_gets_no_note_about_a_folder_above(fake_pypi, capsys, tmp_path, monkeypatch):
+    # uv reads the nearest settings only: a project with a [tool.uv] of its own never takes the folder above's.
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    (tmp_path / "uv.toml").write_text('exclude-newer = "2025-01-01T00:00:00Z"\n', encoding="utf-8")
+    (tmp_path / "app").mkdir()
+    path = tmp_path / "app" / "pyproject.toml"
+    path.write_text('[project]\ndependencies = ["purewheel"]\n[tool.uv]\npackage = false\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "-q")
+    assert code == 0
+    assert "exclude-newer" not in err
+
+
+def test_project_uv_toml_beside_it_that_cannot_be_read_is_an_error(fake_pypi, capsys, tmp_path, monkeypatch):
+    (tmp_path / "uv.toml").write_text("", encoding="utf-8")
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[project]\ndependencies = ["purewheel"]\n', encoding="utf-8")
+    read_text = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self.name == "uv.toml":
+            raise PermissionError(13, "Permission denied")
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    assert f"{tmp_path / 'uv.toml'}: can't be read" in err
+    assert fake_pypi == []
+
+
+WORKSPACE_ROOT = '[project]\nname = "root"\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+
+
+def _workspace_member(tmp_path, member_text, root_text=WORKSPACE_ROOT, folder="packages/app"):
+    (tmp_path / "pyproject.toml").write_text(root_text, encoding="utf-8")
+    member = tmp_path / folder
+    member.mkdir(parents=True)
+    path = member / "pyproject.toml"
+    path.write_text('[project]\nname = "app"\ndependencies = ["dated"]\n' + member_text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_workspace_member_exclude_newer_is_ignored_as_uv_does(fake_pypi, capsys, tmp_path, monkeypatch, beside):
+    # uv loads a workspace member's settings from the workspace root alone (FilesystemOptions::find on the
+    # workspace's install path), so the member's own cutoff, in [tool.uv] or a uv.toml beside it, isn't applied.
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    cutoff = 'exclude-newer = "2025-01-01T00:00:00Z"\n'
+    path = _workspace_member(tmp_path, "" if beside else "[tool.uv]\n" + cutoff)
+    if beside:
+        (path.parent / "uv.toml").write_text(cutoff, encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert json.loads(out)["packages"][0]["version"] == "2.0"
+    config = path.parent / "uv.toml" if beside else path
+    assert (
+        f"{config} sets exclude-newer, which uv ignores in a workspace member: it uses the workspace root's "
+        f"settings ({tmp_path / 'pyproject.toml'}), and so does wheelgap"
+    ) in err
+    assert "the newest matching release uploaded before" not in err
+
+
+@pytest.mark.parametrize("root_uv_toml", [False, True])
+@pytest.mark.parametrize("member_text", ["", '[tool.uv]\nexclude-newer = "2025-03-01T00:00:00Z"\n'])
+def test_workspace_member_takes_exclude_newer_from_the_root(
+    fake_pypi, capsys, tmp_path, monkeypatch, root_uv_toml, member_text
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    # The root's uv.toml is read in place of its [tool.uv], whose later cutoff would let 2.0 in.
+    root_cutoff = "2025-03-01T00:00:00Z" if root_uv_toml else "2025-01-01T00:00:00Z"
+    root_text = (
+        f'[project]\nname = "root"\n[tool.uv]\nexclude-newer = "{root_cutoff}"\n'
+        '[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+    )
+    path = _workspace_member(tmp_path, member_text, root_text)
+    if root_uv_toml:
+        (tmp_path / "uv.toml").write_text('exclude-newer = "2025-01-01T00:00:00Z"\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert json.loads(out)["packages"][0]["version"] == "1.0"
+    assert ("which uv ignores in a workspace member" in err) == bool(member_text)
+    assert "which uv applies here" not in err and "may apply" not in err
+
+
+@pytest.mark.parametrize(
+    "root_text, folder",
+    [
+        (WORKSPACE_ROOT, "examples/demo"),  # not in members
+        (WORKSPACE_ROOT, "packages/app/nested"),  # `*` stays within one folder name
+        (WORKSPACE_ROOT + 'exclude = ["packages/app"]\n', "packages/app"),
+        ('[project]\nname = "outer"\n[tool.uv]\nexclude-newer = "2025-03-01T00:00:00Z"\n', "packages/app"),
+    ],
+)
+def test_project_outside_a_workspace_keeps_its_own_exclude_newer(
+    fake_pypi, capsys, tmp_path, monkeypatch, root_text, folder
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    path = _workspace_member(tmp_path, '[tool.uv]\nexclude-newer = "2025-01-01T00:00:00Z"\n', root_text, folder)
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert json.loads(out)["packages"][0]["version"] == "1.0"
+    assert "workspace" not in err and "folder above" not in err
+
+
+@pytest.mark.parametrize("members", ['["packages/**"]', '["../*/packages/*"]', '"packages/*"'])
+def test_workspace_membership_wheelgap_cannot_match_is_refused_with_a_cutoff(
+    fake_pypi, capsys, tmp_path, monkeypatch, members
+):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "dated", DATED)
+    monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
+    root_text = f'[project]\nname = "root"\n[tool.uv.workspace]\nmembers = {members}\n'
+    path = _workspace_member(tmp_path, '[tool.uv]\nexclude-newer = "2025-01-01T00:00:00Z"\n', root_text)
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64")
+    assert code == 2
+    root = tmp_path / "pyproject.toml"
+    assert f"{path}: wheelgap can't tell whether this is a member of the workspace at {root}" in err
+    assert fake_pypi == []
+    # With no cutoff at the member or the root, membership doesn't change the answer.
+    path.write_text('[project]\nname = "app"\ndependencies = ["dated"]\n', encoding="utf-8")
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert json.loads(out)["packages"][0]["version"] == "2.0"
+
+
+def test_project_exclude_newer_refuses_unknown_upload_time(fake_pypi, capsys, tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\ndependencies = ["ranged>=1"]\n[tool.uv]\nexclude-newer = "2025-01-01"\n', encoding="utf-8"
+    )
+    code, out, err = run(capsys, str(path), "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 1
+    package = json.loads(out)["packages"][0]
+    assert package["results"] == {"win-arm64": "unknown"}
+    assert "no valid upload_time_iso_8601" in package["error"]
+
+
+def test_project_exclude_newer_applies_to_selected_extra(fake_pypi, capsys, tmp_path, monkeypatch):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "dated",
+        {
+            "1.0": [{"filename": "dated-1.0-py3-none-any.whl", "upload_time_iso_8601": "2024-01-01T00:00:00Z"}],
+            "2.0": [{"filename": "dated-2.0.tar.gz", "upload_time_iso_8601": "2025-02-01T00:00:00Z"}],
+        },
+    )
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\ndependencies = ["dated>=1"]\n[project.optional-dependencies]\ntest = ["dated>=1"]\n'
+        '[tool.uv]\nexclude-newer = "2025-01-01T00:00:00Z"\n',
+        encoding="utf-8",
+    )
+    code, out, err = run(capsys, str(path), "--extra", "test", "-p", "3.13", "-t", "win-arm64", "--json")
+    assert code == 0
+    assert [(p["name"], p["version"]) for p in json.loads(out)["packages"]] == [("dated", "1.0")]
+
+
+LOCKED_PYTHON_FILES = {
+    "poetry.lock": ("[[package]]", "python-versions", 'files = [{file = "purewheel-3.1-py3-none-any.whl"}]'),
+    # inherit_metadata: the lock records each package's marker, which the range needs (see the test below)
+    "pdm.lock": (
+        "[[package]]",
+        "requires_python",
+        'files = [{file = "purewheel-3.1-py3-none-any.whl"}]\n\n[metadata]\n'
+        'strategy = ["cross_platform", "inherit_metadata"]',
+    ),
+    "pylock.toml": ("[[packages]]", "requires-python", 'wheels = [{name = "purewheel-3.1-py3-none-any.whl"}]'),
+}
+
+
+@pytest.mark.parametrize("lockfile", LOCKED_PYTHON_FILES)
+def test_offline_locked_package_python_range(capsys, tmp_path, fake_pypi, lockfile, monkeypatch):
+    from conftest import FAKE_INDEX
+
+    from wheelgap import check_lockfile, make_targets
+
+    table, key, files = LOCKED_PYTHON_FILES[lockfile]
+    path = tmp_path / lockfile
+    path.write_text(f'{table}\nname = "purewheel"\nversion = "3.1"\n{key} = "<3.13"\n{files}\n', encoding="utf-8")
+    args = (str(path), "--offline", "--explain", "-t", "linux-x86_64", "-p", "3.12,3.13")
+    code, out, _ = run(capsys, *args, "--json")
+    assert code == 1
+    packages = json.loads(out)["packages"]
+    assert [r["results"] for r in packages] == [
+        {"3.12 linux-x86_64": "wheel", "3.13 linux-x86_64": "n/a"},
+        {"3.12 linux-x86_64": "n/a", "3.13 linux-x86_64": "missing"},
+    ]
+    assert packages[1]["rejected"]["3.13 linux-x86_64"] == [
+        {"file": "purewheel-3.1-py3-none-any.whl", "reason": "requires Python <3.13"}
+    ]
+    assert "requires Python <3.13" in run(capsys, *args)[1]
+    targets = make_targets(["3.12", "3.13"], "linux-x86_64")
+    results = check_lockfile(path, targets, offline=True)
+    assert results[0].statuses[targets[0]] is Status.WHEEL
+    assert results[1].statuses[targets[1]] is Status.MISSING
+    assert fake_pypi == []
+    assert run(capsys, str(path), "--online", "--no-cache", "-t", "linux-x86_64", "-p", "3.13")[0] == 0
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "purewheel",
+        {"3.1": [{"filename": "purewheel-3.1-py3-none-any.whl", "requires_python": "<3.13"}]},
+    )
+    assert run(capsys, str(path), "--online", "--no-cache", "-t", "linux-x86_64", "-p", "3.13")[0] == 1
+
+
+@pytest.mark.parametrize("order", ["3.13,3.12", "3.12,3.13"])
+def test_offline_locked_python_range_without_a_version(capsys, tmp_path, fake_pypi, order):
+    """pylock.toml lets a package leave `version` out. Each Python still gets its own answer, whatever the -p order."""
+    path = tmp_path / "pylock.toml"
+    path.write_text(
+        '[[packages]]\nname = "purewheel"\nrequires-python = "<3.13"\n'
+        'wheels = [{name = "purewheel-3.1-py3-none-any.whl"}]\n',
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(path), "--offline", "-t", "linux-x86_64", "-p", order, "--json")
+    assert code == 1
+    statuses = {
+        target: status
+        for package in json.loads(out)["packages"]
+        for target, status in package["results"].items()
+        if status != "n/a"
+    }
+    assert statuses == {"3.12 linux-x86_64": "wheel", "3.13 linux-x86_64": "missing"}
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize(
+    ("lockfile", "key", "metadata"),
+    [
+        # Before lock-version 2.1, a direct dependency's Python marker is only in pyproject.toml.
+        ("poetry.lock", "python-versions", '[metadata]\nlock-version = "2.0"\n'),
+        # Without inherit_metadata, a pdm.lock has no markers on its packages.
+        ("pdm.lock", "requires_python", ""),
+        ("pdm.lock", "requires_python", '[metadata]\nstrategy = ["cross_platform"]\n'),
+    ],
+)
+def test_locked_python_range_needs_markers_on_packages(capsys, tmp_path, fake_pypi, lockfile, key, metadata):
+    """Poetry and PDM install a package only on the Pythons its markers select. A lock that doesn't record them per
+    package can't say whether the range leaves out a Python the package is installed on, so it's read as before."""
+    path = tmp_path / lockfile
+    path.write_text(
+        f'[[package]]\nname = "purewheel"\nversion = "3.1"\n{key} = "<3.13"\n'
+        'files = [{file = "purewheel-3.1-py3-none-any.whl"}]\n\n' + metadata,
+        encoding="utf-8",
+    )
+    code, out, _ = run(capsys, str(path), "--offline", "-t", "linux-x86_64", "-p", "3.12,3.13", "--json")
+    assert code == 0
+    assert [p["results"] for p in json.loads(out)["packages"]] == [
+        {"3.12 linux-x86_64": "wheel", "3.13 linux-x86_64": "wheel"}
+    ]
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize("restriction", ["", 'python-versions = "*"', 'python-versions = "^3.12"'])
+def test_offline_locked_package_python_range_unrestricted(capsys, tmp_path, fake_pypi, restriction):
+    path = tmp_path / "poetry.lock"
+    path.write_text(
+        '[[package]]\nname = "purewheel"\nversion = "3.1"\n'
+        'files = [{file = "purewheel-3.1-py3-none-any.whl"}]\n' + restriction,
+        encoding="utf-8",
+    )
+    assert run(capsys, str(path), "--offline", "-t", "linux-x86_64", "-p", "3.13")[0] == 0
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize("lockname", ["uv.lock", "app.py.lock"])
+@pytest.mark.parametrize("requires_python", [">=3.10,<3.15", "==3.14.*", "~=3.14.0", ">=3.10,!=3.15.*"])
+def test_uv_lock_online_uses_python_lower_bound(capsys, tmp_path, fake_pypi, monkeypatch, lockname, requires_python):
+    from conftest import FAKE_INDEX
+
+    from wheelgap import check_lockfile, make_targets
+
+    filename = "purewheel-3.1-py3-none-any.whl"
+    monkeypatch.setitem(FAKE_INDEX, "purewheel", {"3.1": [{"filename": filename, "requires_python": requires_python}]})
+    lock = tmp_path / lockname
+    manifest = '[manifest]\nrequirements = [{ name = "purewheel" }]\n' if lockname.endswith(".py.lock") else ""
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.12"\n' + manifest + "\n[[package]]\n"
+        'name = "purewheel"\nversion = "3.1"\nsource = {registry = "https://pypi.org/simple"}\n'
+        f'wheels = [{{url = "https://files.pythonhosted.org/{filename}"}}]\n',
+        encoding="utf-8",
+    )
+    args = (str(lock), "--no-cache", "-p", "3.15", "-t", "linux-x86_64")
+    assert run(capsys, *args, "--offline")[0] == 0
+    code, out, err = run(capsys, *args, "--online", "--json", "--explain")
+    assert code == 0
+    _assert_matches_output_schema(json.loads(out))
+    package = json.loads(out)["packages"][0]
+    assert package["results"] == {"linux-x86_64": "wheel"}
+    assert package["pip_refuses"] == {filename: f"requires Python {requires_python}"}
+    assert "note: 1 package is checked as uv installs it, though pip would refuse it" in err
+    assert (
+        "purewheel 3.1 on linux-x86_64: checked as uv installs it (uv checks the Requires-Python lower bound); "
+        f"pip refuses it: requires Python {requires_python}"
+    ) in run(capsys, *args, "--online", "--explain")[1]
+    targets = make_targets("3.15", "linux-x86_64")
+    result = check_lockfile(lock, targets, online=True)[0]
+    assert result.statuses[targets[0]] is Status.WHEEL
+    assert result.to_dict()["pip_refuses"] == package["pip_refuses"]
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("purewheel==3.1\n", encoding="utf-8")
+    code, out, _ = run(capsys, str(requirements), *args[1:], "--online", "--json")
+    assert code == 1
+    assert json.loads(out)["packages"][0]["results"] == {"linux-x86_64": "missing"}
+
+
+def test_uv_lock_online_python_upper_bound_is_per_python(capsys, tmp_path, fake_pypi, monkeypatch):
+    """With several Pythons, only the one pip refuses gets its files back, and only its entry has pip_refuses."""
+    from conftest import FAKE_INDEX
+
+    filename = "purewheel-3.1-py3-none-any.whl"
+    monkeypatch.setitem(FAKE_INDEX, "purewheel", {"3.1": [{"filename": filename, "requires_python": ">=3.10,<3.15"}]})
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.12"\n\n[[package]]\n'
+        'name = "purewheel"\nversion = "3.1"\nsource = {registry = "https://pypi.org/simple"}\n'
+        f'wheels = [{{url = "https://files.pythonhosted.org/{filename}"}}]\n',
+        encoding="utf-8",
+    )
+    args = (str(lock), "--no-cache", "--online", "--json", "-p", "3.14,3.15", "-t", "linux-x86_64")
+    code, out, err = run(capsys, *args)
+    assert code == 0
+    data = json.loads(out)
+    _assert_matches_output_schema(data)
+    assert [(p["results"], p.get("pip_refuses")) for p in data["packages"]] == [
+        ({"3.14 linux-x86_64": "wheel", "3.15 linux-x86_64": "n/a"}, None),
+        ({"3.14 linux-x86_64": "n/a", "3.15 linux-x86_64": "wheel"}, {filename: "requires Python >=3.10,<3.15"}),
+    ]
+    assert "note: 1 package is checked as uv installs it" in err
+    assert "pip would refuse" not in run(capsys, *args, "-q")[2]
+
+
+@pytest.mark.parametrize(
+    ("requires", "python", "ignores"),
+    [
+        (">=3.10,<3.15", "3.15", True),
+        ("<=3.14", "3.15", True),
+        ("<3.15", "3.14", False),
+        (">=3.10,<3.15", "3.9", False),
+        ("==3.14.*", "3.15", True),
+        ("==3.16.*", "3.15", False),
+        (">=3.16", "3.15", False),
+        ("==3.14.*,<3.15", "3.15", True),
+        ("~=3.14.0", "3.15", True),
+        ("~=3.16.0", "3.15", False),
+        ("~=3.13.0,<3.15", "3.15", True),
+        ("!=3.15.*", "3.15", True),
+        ("!=3.15.*,<3.15", "3.15", True),
+        (">=3.10,!=3.15.*", "3.15", True),
+        (">=3.15,!=3.15.*", "3.15", False),
+        (">=3.14,!=3.14.*,!=3.15.*", "3.15", False),
+        (">=3.14,!=3.14.*,<3.16", "3.15", False),
+        (">=3.15.99,!=3.15.99", "3.15", False),
+        (">=3.16,<3.12", "3.15", True),
+        ("==3.14,!=3.14", "3.15", True),
+        # Checked against uv 0.13.9 itself (uv pip install --dry-run on wheels with these Requires-Python).
+        ("==3.14.*", "3.13", False),
+        ("~=3.14.0", "3.13", False),
+        ("~=3.13.0", "3.15", True),
+        ("==3.14", "3.15", True),
+        ("===3.14", "3.15", True),
+        ("==3.15.0", "3.15", True),
+        # pip takes these, so there is nothing for uv to restore.
+        (">=3.10,!=3.15.*", "3.14", False),
+        ("!=3.15.*", "3.14", False),
+        ("invalid", "3.15", False),
+    ],
+)
+def test_uv_ignores_python_rejection_when_lower_bound_allows(requires, python, ignores):
+    from wheelgap.sources import uv_ignores_python_rejection
+
+    assert uv_ignores_python_rejection(requires, python) is ignores
+
+
+def test_requirements_file_conflicting_with_constraint_fails_without_lookup(capsys, tmp_path, fake_pypi):
+    req = tmp_path / "requirements.txt"
+    req.write_text("-c cons.txt\nidna==3.6\n", encoding="utf-8")
+    (tmp_path / "cons.txt").write_text("idna==3.7\n", encoding="utf-8")
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 1
+    assert "unknown" in out
+    expected = "could not check idna: requirement idna==3.6 conflicts with the constraint idna==3.7 (pip refuses this)"
+    assert expected in out
+    assert fake_pypi == []
+
+
+def test_pyproject_non_table_tool_exits_with_source_error(capsys, tmp_path, fake_pypi):
+    req = tmp_path / "requirements.txt"
+    req.write_text("idna==3.10\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("tool = 1\n", encoding="utf-8")
+
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64")
+    assert code == 2 and not out
+    assert "[tool] must be a table" in err
+    assert "AttributeError" not in err
+
+    code, out, err = run(capsys, str(req), "-p", "3.13", "-t", "linux-x86_64", "--json")
+    assert code == 2
+    payload = json.loads(out)["error"]
+    assert set(payload) == {"message", "type"}
+    assert "[tool] must be a table" in payload["message"]
+    assert payload["type"] == "SourceError"
+    assert fake_pypi == []
+
+
+@pytest.mark.parametrize(
+    ("metadata_toml", "expected"),
+    [
+        ("[package.metadata]\nprovides-extras = [1]\n", "provides-extras must be a list of strings"),
+        ("metadata = []\n", "metadata must be a table"),
+        ('[package.metadata]\nprovides-extras = "abc"\n', "provides-extras must be a list of strings"),
+        ("[package.metadata]\nrequires-dev = []\n", "requires-dev must be a table"),
+    ],
+)
+def test_uv_lock_wrong_type_package_metadata_exits_2_with_json_error(
+    capsys, tmp_path, fake_pypi, metadata_toml, expected
+):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0.1.0"\n', encoding="utf-8")
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.13"\n\n'
+        '[[package]]\nname = "purewheel"\nversion = "3.1"\nsource = { registry = "https://pypi.org/simple" }\n\n'
+        '[[package]]\nname = "proj"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+        'dependencies = [{ name = "purewheel" }]\n' + metadata_toml,
+        encoding="utf-8",
+    )
+
+    # Online, plain and with a selection: the lock is refused before anything is looked up.
+    for extra in ([], ["--all-extras"], ["--group", "dev"]):
+        code, out, err = run(capsys, str(lock), "-p", "3.13", "-t", "linux-x86_64", *extra)
+        assert code == 2 and not out
+        assert f"uv.lock: package proj: {expected}" in err
+        assert "AttributeError" not in err
+        assert fake_pypi == []
+
+    code, out, err = run(capsys, str(lock), "-p", "3.13", "-t", "linux-x86_64", "--offline", "--json")
+    assert code == 2
+    payload = json.loads(out)["error"]
+    assert payload["type"] == "SourceError"
+    assert expected in payload["message"]
+    assert fake_pypi == []
+
+
+# #1039: app -> parentpkg -> childpkg, locked for <3.15 but checked on 3.15. uv simplifies away the edge's
+# `python_version < "3.15"` marker when it writes the lock, so only the parent's own requirements still say it.
+PYPI_FILES_1039 = "https://files.pythonhosted.org/packages/ab/cd"
+PARENT_WHEEL_1039 = "parentpkg-1.0-py3-none-any.whl"
+
+
+@pytest.fixture
+def metadata_files_1039(monkeypatch):
+    """Serve parent wheels' PEP 658 METADATA without a real request, as test_fix's meta fixture does."""
+    import urllib.error
+
+    from wheelgap import pypi
+
+    served = type("MetadataFiles", (), {"files": {}, "calls": []})()
+
+    def fetch_text(url, max_bytes, timeout=20.0, attempts=4, deadline=None):
+        served.calls.append(url)
+        host, _, path = url.removeprefix("https://").partition("/")
+        body = served.files.get(path.rpartition("/")[2]) if host == "files.pythonhosted.org" else None
+        if body is None:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return body.decode()
+
+    monkeypatch.setattr(pypi, "fetch_text", fetch_text)
+    return served
+
+
+def _below_lock_project(tmp_path, python='">=3.10,<3.15"', app_deps='[{ name = "parentpkg" }]', manifest=""):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        f"version = 1\nrequires-python = {python}\n{manifest}\n"
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        f"dependencies = {app_deps}\n\n"
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{PYPI_FILES_1039}/{PARENT_WHEEL_1039}" }}]\n'
+        'dependencies = [{ name = "childpkg" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES_1039}/childpkg-1.0.tar.gz" }}\n',
+        encoding="utf-8",
+    )
+    return str(lock)
+
+
+def _wheel_metadata_1039(requires):
+    return (
+        "\n".join(["Metadata-Version: 2.1", "Name: parentpkg", "Version: 1.0", f"Requires-Dist: {requires}"]) + "\n"
+    ).encode()
+
+
+def _index_1039(monkeypatch):
+    from conftest import FAKE_INDEX
+
+    for name, filename in (
+        ("parentpkg", PARENT_WHEEL_1039),
+        ("childpkg", "childpkg-1.0.tar.gz"),
+    ):
+        monkeypatch.setitem(FAKE_INDEX, name, {"1.0": [{"filename": filename, "url": f"{PYPI_FILES_1039}/{filename}"}]})
+
+
+def test_lock_below_target_python_skips_dependency_the_parent_does_not_need(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = _below_lock_project(tmp_path)
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 0, (out, err, metadata_files_1039.calls)
+    assert "childpkg" not in out, out
+    assert 'childpkg on 3.15 not installed (parentpkg only needs it when python_version < "3.15")' in err, err
+    assert f"{PYPI_FILES_1039}/{PARENT_WHEEL_1039}.metadata" in metadata_files_1039.calls
+
+
+@pytest.mark.parametrize(
+    "requires,served",
+    [
+        ("childpkg>=1", True),  # no marker: uv would install it on 3.15
+        ("otherpkg>=1", True),  # the parent says nothing about this child
+        ("childpkg>=1; python_version < '3.15'", False),  # can't read the parent's requirements
+    ],
+)
+def test_lock_below_target_python_keeps_a_gap_it_cannot_rule_out(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch, requires, served
+):
+    _index_1039(monkeypatch)
+    if served:
+        metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(requires)
+    lock = _below_lock_project(tmp_path)
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1 and "childpkg" in out
+    assert "not installed" not in err
+
+
+def test_lock_below_target_python_keeps_a_child_the_project_itself_asks_for(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    """#1046 review: the project's own edge has no marker, and uv records no Requires-Dist for an editable package, so
+    parentpkg's `childpkg; python_version < "3.15"` must not drop it: app needs it on 3.15 with no condition."""
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = _below_lock_project(tmp_path, app_deps='[{ name = "parentpkg" }, { name = "childpkg" }]')
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (out, err, metadata_files_1039.calls)
+    assert "childpkg" in out, out
+    assert "not installed" not in err, err
+
+
+def test_lock_below_target_python_keeps_a_child_a_project_extra_asks_for(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    """The same, through an extra of the project: uv records no requirement, and the extra can't be shown to be off."""
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.10,<3.15"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "parentpkg" }]\n'
+        'optional-dependencies = { docs = [{ name = "childpkg" }] }\n\n'
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{PYPI_FILES_1039}/{PARENT_WHEEL_1039}" }}]\n'
+        'dependencies = [{ name = "childpkg" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES_1039}/childpkg-1.0.tar.gz" }}\n',
+        encoding="utf-8",
+    )
+
+    code, out, err = run(capsys, str(lock), "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (out, err)
+    assert "childpkg" in out, out
+    assert "not installed" not in err, err
+
+
+@pytest.mark.parametrize(
+    ("app_table", "requires", "what"),
+    [
+        # #1046 review: a dev group, which `uv sync` installs unless it's told not to.
+        (
+            '[package.dev-dependencies]\ndev = [{ name = "childpkg" }]\n',
+            'childpkg>=1; python_version < "3.15"',
+            "dev-dependencies.dev",
+        ),
+        # And an extra that may be on: app[docs] asks for parentpkg[x], which asks for childpkg only under extra x.
+        (
+            '[package.optional-dependencies]\ndocs = [{ name = "parentpkg", extra = ["x"] }]\n',
+            'childpkg>=1; extra == "x"',
+            "optional-dependencies.docs",
+        ),
+    ],
+)
+def test_lock_below_target_python_keeps_a_child_a_group_may_install(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch, app_table, requires, what
+):
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(requires)
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.10,<3.15"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "parentpkg" }]\n'
+        f"{app_table}\n"
+        '[[package]]\nname = "parentpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{PYPI_FILES_1039}/{PARENT_WHEEL_1039}" }}]\n'
+        'dependencies = [{ name = "childpkg" }]\n\n'
+        '[[package]]\nname = "childpkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "{PYPI_FILES_1039}/childpkg-1.0.tar.gz" }}\n',
+        encoding="utf-8",
+    )
+
+    code, out, err = run(capsys, str(lock), "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (what, out, err, metadata_files_1039.calls)
+    assert "childpkg" in out, (what, out)
+    assert "not installed" not in err, (what, err)
+
+
+def test_lock_below_target_python_keeps_a_child_the_locks_override_names(
+    capsys, tmp_path, fake_pypi, metadata_files_1039, monkeypatch
+):
+    """#1046 review: an override replaces every requirement on its package, so uv installs childpkg on 3.15 even
+    though parentpkg only asks for it below 3.15. The documented way to drop a dependency is an override with
+    `sys_platform == 'never'`, and wheelgap doesn't read the override's marker here: it keeps the child."""
+    _index_1039(monkeypatch)
+    metadata_files_1039.files[PARENT_WHEEL_1039 + ".metadata"] = _wheel_metadata_1039(
+        'childpkg>=1; python_version < "3.15"'
+    )
+    lock = _below_lock_project(tmp_path, manifest='[manifest]\noverrides = [{ name = "childpkg" }]\n')
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64")
+
+    assert code == 1, (out, err, metadata_files_1039.calls)
+    assert "childpkg" in out, out
+    assert "not installed" not in err, err
+
+
+def test_lock_below_target_python_does_not_fetch_metadata_offline(capsys, tmp_path, metadata_files_1039):
+    lock = _below_lock_project(tmp_path)
+
+    code, out, err = run(capsys, lock, "-p", "3.15", "-t", "linux-x86_64", "--offline")
+
+    assert code == 1 and "childpkg" in out
+    assert "not installed" not in err
+    assert metadata_files_1039.calls == []
